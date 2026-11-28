@@ -56,9 +56,12 @@ final class HookSocketPermissionCleanupTests: XCTestCase {
         defer { close(newClient) }
 
         await fulfillment(of: [stopDelivered, newRegistered], timeout: 2)
-        // Drain MainActor tasks spawned by SessionRuntime's onEvent callback.
+        // Drain SessionRuntime ingress and MainActor callbacks, then synchronize
+        // with the socket server's serial queue before checking pending state.
         await runtime.waitForIngress()
         await Task.yield()
+        let stillListening = await server.isListeningForTesting()
+        XCTAssertTrue(stillListening)
 
         let oldClosed = await Task.detached { Self.isClosed(oldClient, timeoutMs: 1000) }.value
         XCTAssertTrue(oldClosed, "Previous turn's permission socket must close on Stop")

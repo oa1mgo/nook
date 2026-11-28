@@ -292,13 +292,6 @@ class HookSocketServer {
         }
     }
 
-    /// Cancel all pending permissions for a session (when Claude stops waiting)
-    func cancelPendingPermissions(sessionId: String) {
-        queue.async { [weak self] in
-            self?.cleanupPendingPermissions(sessionId: sessionId)
-        }
-    }
-
     /// Check if there's a pending permission request for a session
     func hasPendingPermission(sessionId: String) -> Bool {
         permissionsLock.lock()
@@ -314,13 +307,6 @@ class HookSocketServer {
             return nil
         }
         return (pending.event.tool, pending.toolUseId, pending.event.toolInput)
-    }
-
-    /// Cancel a specific pending permission by toolUseId (when tool completes via terminal approval)
-    func cancelPendingPermission(toolUseId: String) {
-        queue.async { [weak self] in
-            self?.cleanupSpecificPermission(toolUseId: toolUseId)
-        }
     }
 
     private func cleanupSpecificPermission(toolUseId: String) {

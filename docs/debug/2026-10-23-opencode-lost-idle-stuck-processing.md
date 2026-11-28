@@ -19,7 +19,7 @@ opencode 侧已收到 `finish=stop` 并完成落库；Nook 只收到流式文本
 
 其中 `step-finish` 与 `message.updated` 的 sqlite 落库记录能证明「事件已产生、但没送到 Nook」；`session.idle` 是 ephemeral bus event、不落库，因此无法区分「opencode 没发」还是「发了没送到」——能确认的只有「Nook 没收到」。由于：
 
-1. 当时 Nook 的 `.stop` 只由 `session.idle` 产生（`finish=stop` 只 flush 文本，不发 `.stop`），而 v1.19 schema 已把 `session.idle` 标为 deprecated——同点发布的 `session.status=idle` 当时只 flush、不产 `.stop`；
+1. 当时 Nook 的 `.stop` 只由 `session.idle` 产生（`finish=stop` 只 flush 文本，不发 `.stop`），而 opencode 自 `v1.15.13` 起就已把 `session.idle` 标为 deprecated——同点发布的 `session.status=idle` 当时只 flush、不产 `.stop`；
 2. opencode 的进程退出清理要求 pid 消失，而该实例的 `opencode --port` 进程（pid 70721）至今存活；
 3. `recheckAllSessions()` 当时只有 Codex 有静默超时兜底，opencode 没有；
 
@@ -129,7 +129,7 @@ Nook 日志在 16:16:52.646 之后直到 08:43（次日）没有任何该 sessio
 落地行为：
 
 - `handleSessionStatus` 的 `idle` 分支：flush 之后**无条件 emit `.stop`**（adapter 不持有 phase，不做判断）。
-- `handleSessionIdle`：**先 flush，再 `cleanupState`**，最后 emit `.stop`（旧版本兜底 + 幂等）。
+- `handleSessionIdle`：**先 flush，再 `cleanupState`**，最后 emit `.stop`（与 `status=idle` 互为冗余 + 幂等）。
 - phase guard 落在 `SessionStore.processOpencodeStop`：只有 `phase.isActive`（`.processing` / `.compacting`）
   才做「phase → `.idle`」+ 完成通知；`.waitingForInput` / `.waitingForApproval` / `.waitingForTerminalApproval`
   / 已 `.idle` 不动（避免把等待态覆盖成结束态）。

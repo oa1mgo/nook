@@ -1145,8 +1145,12 @@ actor SessionStore {
         // event carries no `que_` request id). Merge rather than clobber so
         // whichever path holds the authoritative fields wins.
         let existing: AskUserQuestionContext? = {
-            guard let current = session.pendingQuestionContext else { return nil }
+            guard session.phase.isWaitingForInput,
+                  let current = session.pendingQuestionContext else { return nil }
             if let incomingId = requestId, let existingId = current.requestId, incomingId != existingId {
+                return nil
+            }
+            if !toolUseId.isEmpty, !current.toolUseId.isEmpty, toolUseId != current.toolUseId {
                 return nil
             }
             return current
@@ -1739,6 +1743,10 @@ actor SessionStore {
 
         case .image, .interrupted:
             break
+        }
+
+        if !session.phase.isWaitingForInput {
+            session.pendingQuestionContext = nil
         }
     }
 

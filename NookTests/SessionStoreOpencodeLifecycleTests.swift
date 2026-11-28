@@ -98,7 +98,7 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
     func testStopWhileWaitingForApprovalKeepsPhase() async throws {
         let store = SessionStore.shared
         await store.resetForTesting()
-        await store.setPermissionPromptNotificationDelayForTesting(50_000_000)  // 50ms
+        await store.setPermissionPromptNotificationDelayForTesting(150_000_000)  // 150ms
         let recorder = NotificationRecorder()
         let cancellable = store.completionNotificationsPublisher.sink { recorder.record($0) }
         defer { cancellable.cancel() }
@@ -115,13 +115,14 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
             alwaysPatterns: []
         ))
         let notificationsBeforeStop = recorder.snapshot().count
+        XCTAssertEqual(notificationsBeforeStop, 0, "prompt notification must still be held before stop")
         await store.process(.opencodeStopped(sessionId: "approval", cwd: "/tmp/proj"))
 
         let session = await store.session(for: "approval")
         XCTAssertTrue(session?.phase.isWaitingForApproval == true)
         XCTAssertEqual(recorder.snapshot().count, notificationsBeforeStop)
 
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertEqual(
             recorder.snapshot().count, 1,
             "stop while still waiting for approval must preserve the delayed prompt notification"
@@ -177,7 +178,7 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
     func testPermissionRepliedWithUnknownRequestIdIsIgnored() async throws {
         let store = SessionStore.shared
         await store.resetForTesting()
-        await store.setPermissionPromptNotificationDelayForTesting(50_000_000)  // 50ms
+        await store.setPermissionPromptNotificationDelayForTesting(150_000_000)  // 150ms
         let recorder = NotificationRecorder()
         let cancellable = store.completionNotificationsPublisher.sink { recorder.record($0) }
         defer { cancellable.cancel() }
@@ -195,8 +196,9 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         let session = await store.session(for: "replied-stale")
         XCTAssertTrue(session?.phase.isWaitingForApproval == true)
         XCTAssertEqual(session?.activePermission?.opencodeRequestId, "per_B")
+        XCTAssertTrue(recorder.snapshot().isEmpty, "prompt notification for B must still be held when late reply for A arrives")
 
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertEqual(
             recorder.snapshot().count, 1,
             "late reply for request A must not cancel request B's delayed prompt notification"
@@ -280,22 +282,80 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         XCTAssertEqual(session?.phase, .idle)
     }
 
-    /// 端到端链路：`question.asked` 打开问题后，TUI 发出 `question.rejected` 经
-    /// OpencodeHookAdapter → SessionStore → SessionMonitor 推送实时快照，
-    /// 面板按 sessionId 读取实时状态后立即退出并阻止旧请求再次提交。
+    /// 即使 `question.replied` / `question.rejected` 丢包、由后续实时 chat item 把
+    /// phase 拉回 `.processing`，旧问题的 `pendingQuestionContext` 也必须清空，
+    /// 防止下一轮 DEFENSIVE 路径（requestId == nil）误继承上一轮的 requestId。
+    func testRealtimeChatItemLeavingWaitingForInputClearsStaleQuestionContext() async {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await startProcessingSession(store, id: "q-stale-ctx")
+        await store.process(.opencodeWaitingForUserInput(
+            sessionId: "q-stale-ctx",
+            cwd: "/tmp/proj",
+            toolUseId: "call-1",
+            questions: [
+                QuestionItem(
+                    question: "First?",
+                    header: nil,
+                    options: [QuestionOption(label: "Yes", description: nil)],
+                    multiple: false,
+                    custom: true
+                )
+            ],
+            requestId: "que_old"
+        ))
+
+        await store.process(.realtimeChatItemBatch([
+            ChatItemUpdate(
+                id: "after-answer-text",
+                sessionId: "q-stale-ctx",
+                block: .assistantText("continuing after answer"),
+                ordering: .timestamp(Date()),
+                mutation: .insert,
+                provider: .opencode
+            )
+        ]))
+
+        let resumed = await store.session(for: "q-stale-ctx")
+        XCTAssertEqual(resumed?.phase, .processing)
+        XCTAssertNil(resumed?.pendingQuestionContext)
+
+        await store.process(.opencodeWaitingForUserInput(
+            sessionId: "q-stale-ctx",
+            cwd: "/tmp/proj",
+            toolUseId: "call-2",
+            questions: [
+                QuestionItem(
+                    question: "Second?",
+                    header: nil,
+                    options: [QuestionOption(label: "No", description: nil)],
+                    multiple: false,
+                    custom: true
+                )
+            ],
+            requestId: nil
+        ))
+
+        let nextQuestion = await store.session(for: "q-stale-ctx")
+        XCTAssertEqual(nextQuestion?.phase, .waitingForInput)
+        XCTAssertNil(nextQuestion?.pendingQuestionContext?.requestId, "new defensive question must not inherit stale requestId")
+        XCTAssertEqual(nextQuestion?.pendingQuestionContext?.toolUseId, "call-2")
+    }
+
+    /// 端到端链路：`question.asked` 与 `question.rejected` 均经 OpencodeHookAdapter
+    /// → SessionStore → SessionMonitor 推送实时快照，面板按 sessionId 读取实时状态后
+    /// 立即退出并阻止旧请求再次提交。
     func testExternalQuestionRejectedPropagatesToLiveSessionMonitorAndDismissesPanel() async throws {
         let store = SessionStore.shared
         await store.resetForTesting()
 
         let sessionId = "qrej-live-\(UUID().uuidString)"
         let monitor = SessionMonitor()
-        var snapshots: [[SessionState]] = []
         let waitingArrived = expectation(description: "SessionMonitor receives waitingForInput")
         let rejectedArrived = expectation(description: "SessionMonitor receives processing after question.rejected")
         var didSeeWaiting = false
         var didSeeRejected = false
         let cancellable = monitor.$instances.sink { instances in
-            snapshots.append(instances)
             guard let live = QuestionPanelLiveState.liveSession(for: sessionId, in: instances) else { return }
             if !didSeeWaiting, live.phase == .waitingForInput, live.pendingQuestionContext?.requestId == "que_live_1" {
                 didSeeWaiting = true
@@ -307,22 +367,49 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         }
         defer { cancellable.cancel() }
 
-        await startProcessingSession(store, id: sessionId)
-        await store.process(.opencodeWaitingForUserInput(
-            sessionId: sessionId,
-            cwd: "/tmp/proj",
-            toolUseId: "tool-live-1",
-            questions: [
-                QuestionItem(
-                    question: "Proceed?",
-                    header: nil,
-                    options: [QuestionOption(label: "Yes", description: nil)],
-                    multiple: false,
-                    custom: true
-                )
-            ],
-            requestId: "que_live_1"
+        func feed(_ events: [OpencodeSessionEvent]) async {
+            for event in events {
+                switch event {
+                case .sessionStart(let sid, let cwd, let provisional, let pid):
+                    await store.process(.opencodeSessionStarted(sessionId: sid, cwd: cwd, provisional: provisional, pid: pid))
+                case .processingStarted(let sid, let cwd):
+                    await store.process(.opencodeProcessingStarted(sessionId: sid, cwd: cwd))
+                case .waitingForUserInput(let sid, let cwd, let toolUseId, let questions, let requestId):
+                    await store.process(.opencodeWaitingForUserInput(
+                        sessionId: sid, cwd: cwd, toolUseId: toolUseId, questions: questions, requestId: requestId
+                    ))
+                default:
+                    break
+                }
+            }
+        }
+
+        let busyAdapted = OpencodeHookAdapter.adapt(OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "session.status",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "cwd": AnyCodable("/tmp/proj"),
+                "status": AnyCodable(["type": "busy"]),
+            ]
         ))
+        await feed(busyAdapted)
+
+        let askedAdapted = OpencodeHookAdapter.adapt(OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "question.asked",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "cwd": AnyCodable("/tmp/proj"),
+                "id": AnyCodable("que_live_1"),
+                "tool": AnyCodable(["callID": "tool-live-1"]),
+                "questions": AnyCodable([[
+                    "question": "Proceed?",
+                    "options": [["label": "Yes"]],
+                ] as [String: Any]]),
+            ]
+        ))
+        await feed(askedAdapted)
         await fulfillment(of: [waitingArrived], timeout: 2)
 
         let waitingLive = QuestionPanelLiveState.liveSession(for: sessionId, in: monitor.instances)
@@ -333,7 +420,7 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
             supportsInlineAnswer: true
         ))
 
-        let adapted = OpencodeHookAdapter.adapt(OpencodeHookEnvelope(
+        let rejectedAdapted = OpencodeHookAdapter.adapt(OpencodeHookEnvelope(
             origin: "opencode",
             type: "question.rejected",
             properties: [
@@ -342,16 +429,11 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
                 "requestID": AnyCodable("que_live_1"),
             ]
         ))
-        for event in adapted {
-            switch event {
-            case .sessionStart(let sid, let cwd, let provisional, let pid):
-                await store.process(.opencodeSessionStarted(sessionId: sid, cwd: cwd, provisional: provisional, pid: pid))
-            case .processingStarted(let sid, let cwd):
-                await store.process(.opencodeProcessingStarted(sessionId: sid, cwd: cwd))
-            default:
-                break
-            }
-        }
+        XCTAssertFalse(rejectedAdapted.contains { event in
+            if case .sessionStart = event { return true }
+            return false
+        }, "session already registered by question.asked should not emit synthetic sessionStart on question.rejected")
+        await feed(rejectedAdapted)
         await fulfillment(of: [rejectedArrived], timeout: 2)
 
         let rejectedLive = QuestionPanelLiveState.liveSession(for: sessionId, in: monitor.instances)

@@ -1016,6 +1016,7 @@ struct NotchView: View {
                     viewModel: viewModel,
                     onClose: { viewModel.navigateBack() }
                 )
+                .id(snapshot.sessionId)
                 // Question panel sizes to its content.  The ViewModel's
                 // openedSize.question uses questionContentHeight() which
                 // is computed from the actual question data (option count,
