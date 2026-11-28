@@ -1002,14 +1002,21 @@ struct NotchView: View {
                     primaryTextColor: expandedPrimaryTextColor,
                     secondaryTextColor: expandedSecondaryTextColor
                 )
-            case .question(let session):
+            case .question(let snapshot):
+                let resolvedSession = QuestionPanelLiveState.liveSession(
+                    for: snapshot.sessionId,
+                    in: sessionMonitor.instances
+                ) ?? snapshot
                 QuestionPanelView(
-                    session: session,
-                    replyProvider: (try? QuestionReplyProviderRegistry.shared.provider(for: session))
-                        ?? TerminalFallbackProvider(provider: session.provider),
+                    sessionId: snapshot.sessionId,
+                    initialSession: resolvedSession,
+                    sessionMonitor: sessionMonitor,
+                    replyProvider: (try? QuestionReplyProviderRegistry.shared.provider(for: resolvedSession))
+                        ?? TerminalFallbackProvider(provider: resolvedSession.provider),
                     viewModel: viewModel,
                     onClose: { viewModel.navigateBack() }
                 )
+                .id(snapshot.sessionId)
                 // Question panel sizes to its content.  The ViewModel's
                 // openedSize.question uses questionContentHeight() which
                 // is computed from the actual question data (option count,

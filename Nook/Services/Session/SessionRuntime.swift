@@ -113,12 +113,6 @@ final class SessionRuntime {
                     if event.status == "ended" {
                         InterruptWatcherManager.shared.stopWatching(sessionId: event.sessionId)
                     }
-                    if event.event == "Stop" {
-                        HookSocketServer.shared.cancelPendingPermissions(sessionId: event.sessionId)
-                    }
-                    if event.event == "PostToolUse", let toolUseId = event.toolUseId {
-                        HookSocketServer.shared.cancelPendingPermission(toolUseId: toolUseId)
-                    }
                 }
             },
             onPermissionFailure: { sessionId, toolUseId in

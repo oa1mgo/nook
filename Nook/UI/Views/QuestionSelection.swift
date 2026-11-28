@@ -54,3 +54,48 @@ enum QuestionSelection {
         return parts.joined(separator: " · ")
     }
 }
+
+/// Pure live-state checks for `QuestionPanelView` so external resolutions
+/// (`question.rejected` / `question.replied` in the TUI, session removal, or
+/// replacement by a newer request) dismiss the open panel and prevent stale
+/// answers from being submitted.
+enum QuestionPanelLiveState {
+    static func liveSession(for sessionId: String, in instances: [SessionState]) -> SessionState? {
+        instances.first { $0.sessionId == sessionId }
+    }
+
+    static func shouldDismiss(
+        liveSession: SessionState?,
+        activeRequestId: String?
+    ) -> Bool {
+        guard let liveSession else { return true }
+        guard liveSession.phase == .waitingForInput else { return true }
+        if let activeRequestId,
+           let liveRequestId = liveSession.pendingQuestionContext?.requestId,
+           liveRequestId != activeRequestId {
+            return true
+        }
+        return false
+    }
+
+    static func canSubmit(
+        liveSession: SessionState?,
+        activeRequestId: String?,
+        supportsInlineAnswer: Bool
+    ) -> Bool {
+        guard !shouldDismiss(liveSession: liveSession, activeRequestId: activeRequestId) else {
+            return false
+        }
+        if supportsInlineAnswer {
+            guard let context = liveSession?.pendingQuestionContext,
+                  !context.questions.isEmpty else {
+                return false
+            }
+            if let activeRequestId,
+               let liveRequestId = context.requestId {
+                return liveRequestId == activeRequestId
+            }
+        }
+        return true
+    }
+}
