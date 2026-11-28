@@ -120,12 +120,11 @@ Nook 日志在 16:16:52.646 之后直到 08:43（次日）没有任何该 sessio
 
 ### B. 双结束信号（已实施）
 
-源码依据（本地 opencode v1.19.x）：
+源码依据（上游 `v1.15.13` / `v1.17.20` 与本地 `v1.19.x` 一致）：
 
 - `packages/opencode/src/session/status.ts` 的 `SessionStatus.set()` 在 `status.type === "idle"` 时，
   先 `publish(Event.Status, {status:{type:"idle"}})`，紧接着 `publish(Event.Idle, {sessionID})` ——
-  `session.status=idle` 与 `session.idle` 是同一次调用产生的 **1:1 双发**。
-- `packages/schema/src/session-status-event.ts` 里 `session.idle` 已标注 `// deprecated`。
+  在 `v1.15.13`、`v1.17.20` 与 `v1.19.x` 中，`session.status=idle` 与 `session.idle` 都是同一次调用产生的 **1:1 双发**；且 `Event.Idle` 在 `v1.15.13` 已标注 `// deprecated`。
 
 落地行为：
 
@@ -142,9 +141,7 @@ Nook 日志在 16:16:52.646 之后直到 08:43（次日）没有任何该 sessio
 - `status=idle` 的语义才是"本轮结束"，且与 `session.idle` 同点双发，改造它不会新增闪烁面
   （凡是会闪的 `session.idle` 同样会闪）。冗余的是传输报文：同一个 `set()` 没被调用时两条一起没有，
   这种「产生路径」缺失只能靠 A 方案的静默兜底。
-- **版本口径**：`status=idle` 只在 opencode ≥1.18 是轮末信号；v1.15.13 / v1.17.x 会在 tool step 之间发
-  `status=idle`，因此该路径对 ≤1.17 **不支持**——这些版本依赖 `session.idle` + 90s 静默兜底。
-  旧版若丢失 `session.idle`，可能出现 step 间闪烁或按步通知。
+- **版本口径（2026-11-29 修正）**：初版沿用旧注释称 `v1.15.13` / `v1.17.x` 会在 tool step 之间触发 `status=idle` 且不支持该路径；核对上游 `v1.15.13`（`status.ts#L72-L78`）与 `v1.17.20`（`status.ts#L36-L42`）源码后确认，这两个版本同样在 `SessionStatus.set(idle)` 同一次调用中 1:1 双发 `session.status=idle` 与 `session.idle`，且 adapter 对所有版本无条件由 `status=idle` 产 `.stop`。`cleanupState` 保留在 `handleSessionIdle`。
 
 实现注意（已处理）：adapter 不持有 phase，`isActive` 判断落在 `SessionStore.processOpencodeStop`。
 **guard 没有写成函数入口早退**：`processOpencodeStop` 在 phase 转移之前还会把 running tool 标 `.interrupted`、
@@ -195,10 +192,7 @@ Nook 日志在 16:16:52.646 之后直到 08:43（次日）没有任何该 sessio
    而 opencode 可能仍阻塞在权限请求上——用户需回 TUI 处理。这是「不永久卡住」换来的有意取舍。
 3. **`.waitingForInput` 出口有限**：只有 `question.replied`、`question.rejected`、`session.status=busy`、
    新一轮用户 prompt 四个出口，其中只有 `busy` 不依赖用户动作；全丢则卡到进程退出。
-4. **≤1.17 不支持新的结束信号路径**：v1.15.13 / v1.17.x 的 `session.status=idle` 在 tool step 之间触发，
-   不能当轮末信号。这些版本依赖 `session.idle` + 90s 静默兜底；旧版丢失 `session.idle` 时可能出现
-   step 间闪烁或按步通知。
-5. **最后一条 `.stop` 之后到达的 chat item 会重新标记 processing**：`applyRealtimeChatItemLifecycle` 对
+4. **最后一条 `.stop` 之后到达的 chat item 会重新标记 processing**：`applyRealtimeChatItemLifecycle` 对
    opencode 的 `assistantText` / tool 完成会把 phase 拉回 `.processing`。若发生在最后一条 `.stop` 之后，
    会一直显示到下一个静默窗口过期。
 

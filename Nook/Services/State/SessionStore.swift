@@ -1114,6 +1114,7 @@ actor SessionStore {
             DebugLog.shared.write("[opencode-phase] processingStarted → suppressed (waitingForTerminalApproval)")
         } else if session.phase.canTransition(to: .processing) {
             session.phase = .processing
+            session.pendingQuestionContext = nil
             DebugLog.shared.write("[opencode-phase] processingStarted → phase set to .processing")
         } else {
             DebugLog.shared.write("[opencode-phase] processingStarted → transition rejected from \(session.phase)")
@@ -1143,7 +1144,13 @@ actor SessionStore {
         // first or second and can be missing requestId (a `message.part.updated`
         // event carries no `que_` request id). Merge rather than clobber so
         // whichever path holds the authoritative fields wins.
-        let existing = session.pendingQuestionContext
+        let existing: AskUserQuestionContext? = {
+            guard let current = session.pendingQuestionContext else { return nil }
+            if let incomingId = requestId, let existingId = current.requestId, incomingId != existingId {
+                return nil
+            }
+            return current
+        }()
         let mergedRequestId = requestId ?? existing?.requestId
         let mergedQuestions = questions.isEmpty ? (existing?.questions ?? []) : questions
         let mergedToolUseId = toolUseId.isEmpty ? (existing?.toolUseId ?? "") : toolUseId
@@ -1171,8 +1178,6 @@ actor SessionStore {
             writeDebugLogAsync("[opencode-lifecycle] ignored pre-registration stop session=\(sessionId.prefix(12)) cwd=\(cwd)")
             return
         }
-        // A pending prompt notification is stale once the turn ends.
-        cancelPermissionPromptNotification(sessionId: sessionId)
         var session = sessions[sessionId] ?? createOpencodeSession(sessionId: sessionId, cwd: cwd)
         let wasActive = session.phase.isActive
         let hadRunningTools = hasRunningTools(in: session)
@@ -1191,6 +1196,14 @@ actor SessionStore {
         // question.rejected / busy / a new prompt.
         if wasActive {
             session.phase = .idle
+            session.pendingQuestionContext = nil
+        }
+        // Keep any pending delayed permission prompt notification while the
+        // session remains waiting for approval; firePermissionPromptNotification
+        // verifies the live phase and requestId before publishing. Cancel only
+        // once the session is no longer waiting for approval.
+        if !session.phase.isWaitingForApproval {
+            cancelPermissionPromptNotification(sessionId: sessionId)
         }
         sessions[sessionId] = session
         publishState()
@@ -1214,6 +1227,7 @@ actor SessionStore {
         session.lastActivity = Date()
         session.completionNotificationAt = nil
         session.phase = .processing
+        session.pendingQuestionContext = nil
         let now = Date()
         let firstUserMessage = session.conversationInfo.firstUserMessage ?? trimmedPrompt
         session.conversationInfo = ConversationInfo(
@@ -1394,10 +1408,11 @@ actor SessionStore {
     /// already advanced and the requestID no longer matches, so the event is
     /// ignored.
     private func processOpencodePermissionReplied(sessionId: String, requestId: String, reply: String) async {
-        // Cancel even when the phase no longer matches: Nook's own reply path
-        // may have resolved the request first, and the delayed prompt
-        // notification must still not fire.
-        cancelPermissionPromptNotification(sessionId: sessionId)
+        // Cancel only the matching request's delayed prompt notification: a late
+        // reply for an earlier request (A) must not silence a newer pending
+        // request (B) on the same session, while a reply for a request already
+        // resolved locally by Nook still cancels that request's pending timer.
+        cancelPermissionPromptNotification(sessionId: sessionId, requestId: requestId)
 
         guard let session = sessions[sessionId],
               case .waitingForApproval(let ctx) = session.phase,
@@ -2223,6 +2238,16 @@ actor SessionStore {
 
         Self.logger.info("permissionApproved: processing toolUseId=\(toolUseId.prefix(12), privacy: .public) currentPhase=\(String(describing: session.phase), privacy: .public)")
 
+        // Refresh activity when resolving a pending approval so sessions that
+        // waited longer than the active quiet window (e.g. external_directory
+        // with no tool call) do not immediately expire on the next recheck.
+        if case .waitingForApproval(let ctx) = session.phase {
+            session.lastActivity = Date()
+            if let requestId = ctx.opencodeRequestId {
+                cancelPermissionPromptNotification(sessionId: sessionId, requestId: requestId)
+            }
+        }
+
         // Update tool status in chat history first
         updateToolStatus(in: &session, toolId: toolUseId, status: .running)
 
@@ -2335,6 +2360,13 @@ actor SessionStore {
 
     private func processPermissionDenied(sessionId: String, toolUseId: String, reason: String?) async {
         guard var session = sessions[sessionId] else { return }
+
+        if case .waitingForApproval(let ctx) = session.phase {
+            session.lastActivity = Date()
+            if let requestId = ctx.opencodeRequestId {
+                cancelPermissionPromptNotification(sessionId: sessionId, requestId: requestId)
+            }
+        }
 
         // Update tool status in chat history first
         updateToolStatus(in: &session, toolId: toolUseId, status: .error)
@@ -2606,6 +2638,7 @@ actor SessionStore {
     private func removeSession(sessionId: String, preservingCodexSuppression: Bool = false) {
         sessions.removeValue(forKey: sessionId)
         cancelPendingSync(sessionId: sessionId)
+        cancelPermissionPromptNotification(sessionId: sessionId)
         blockOrderings.removeValue(forKey: sessionId)
         codexTranscriptLowerBounds.removeValue(forKey: sessionId)
         pendingCodexStartupSessions.remove(sessionId)
@@ -3033,7 +3066,11 @@ actor SessionStore {
         publishCompletionNotification(for: session)
     }
 
-    private func cancelPermissionPromptNotification(sessionId: String) {
+    private func cancelPermissionPromptNotification(sessionId: String, requestId: String? = nil) {
+        if let requestId,
+           pendingPermissionPromptNotifications[sessionId]?.requestId != requestId {
+            return
+        }
         pendingPermissionPromptNotifications.removeValue(forKey: sessionId)?.task.cancel()
     }
 
@@ -3112,12 +3149,14 @@ actor SessionStore {
         ids.formUnion(registeredSessionIds)
         ids.formUnion(earlyChatItemBuffer.sessionIds)
         ids.formUnion(provisionalSessionPids.keys)
+        ids.formUnion(pendingPermissionPromptNotifications.keys)
         return ids
     }
 
     func hasBackgroundTasksForTesting() -> Bool {
         statusCheckTask != nil || opencodePortProbeTask != nil ||
-            !claudeSyncTasks.isEmpty || !codexSyncTasks.isEmpty
+            !claudeSyncTasks.isEmpty || !codexSyncTasks.isEmpty ||
+            !pendingPermissionPromptNotifications.isEmpty
     }
 
     func setSessionPidForTesting(sessionId: String, pid: Int?) {

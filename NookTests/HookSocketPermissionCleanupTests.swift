@@ -12,6 +12,64 @@ final class HookSocketPermissionCleanupTests: XCTestCase {
         try await verifyCleanup(event: "PostToolUse", closesSecond: false)
     }
 
+    func testStopFollowedByNewPermissionRequestStillReceivesApprovalResponse() async throws {
+        let path = "/tmp/nook-perm-\(UUID().uuidString).sock"
+        let server = HookSocketServer(socketPath: path)
+        defer { server.stop() }
+
+        let runtime = SessionRuntime(
+            lifecycle: .init(
+                startIngress: { _ in },
+                stopIngress: {},
+                setStatusChecksRunning: { _ in }
+            ),
+            eventSink: { _ in }
+        )
+        runtime.start()
+        defer { runtime.stop() }
+        let runtimeOnEvent = runtime.hookCallbacks?.onEvent
+
+        let oldRegistered = expectation(description: "old permission socket retained")
+        let stopDelivered = expectation(description: "stop delivered")
+        let newRegistered = expectation(description: "new permission socket retained")
+        server.start(onEvent: { received in
+            runtimeOnEvent?(received)
+            if received.event == "PermissionRequest", received.toolUseId == "old-turn" {
+                oldRegistered.fulfill()
+            } else if received.event == "Stop" {
+                stopDelivered.fulfill()
+            } else if received.event == "PermissionRequest", received.toolUseId == "new-turn" {
+                newRegistered.fulfill()
+            }
+        })
+        let listening = await server.isListeningForTesting()
+        XCTAssertTrue(listening)
+
+        let oldClient = try sendHook(event: "PermissionRequest", status: "waiting_for_approval", toolId: "old-turn", to: path)
+        defer { close(oldClient) }
+        await fulfillment(of: [oldRegistered], timeout: 2)
+
+        // Send Stop immediately followed by the next turn's PermissionRequest.
+        let stopClient = try sendHook(event: "Stop", status: "idle", toolId: "old-turn", to: path)
+        close(stopClient)
+        let newClient = try sendHook(event: "PermissionRequest", status: "waiting_for_approval", toolId: "new-turn", to: path)
+        defer { close(newClient) }
+
+        await fulfillment(of: [stopDelivered, newRegistered], timeout: 2)
+        // Drain MainActor tasks spawned by SessionRuntime's onEvent callback.
+        await runtime.waitForIngress()
+        await Task.yield()
+
+        let oldClosed = await Task.detached { Self.isClosed(oldClient, timeoutMs: 1000) }.value
+        XCTAssertTrue(oldClosed, "Previous turn's permission socket must close on Stop")
+        XCTAssertTrue(server.hasPendingPermission(sessionId: "permission-fixture"))
+
+        server.respondToPermission(toolUseId: "new-turn", decision: "allow")
+        let responseData = await Task.detached { Self.readAll(newClient, timeoutMs: 1000) }.value
+        let response = try JSONDecoder().decode(HookResponse.self, from: responseData)
+        XCTAssertEqual(response.decision, "allow", "New turn's permission socket must still receive approval response")
+    }
+
     private func verifyCleanup(event: String, closesSecond: Bool) async throws {
         let path = "/tmp/nook-perm-\(UUID().uuidString).sock"
         let server = HookSocketServer(socketPath: path)
@@ -53,6 +111,24 @@ final class HookSocketPermissionCleanupTests: XCTestCase {
         guard poll(&descriptor, 1, timeoutMs) > 0 else { return false }
         var byte: UInt8 = 0
         return recv(client, &byte, 1, MSG_DONTWAIT) == 0
+    }
+
+    private nonisolated static func readAll(_ client: Int32, timeoutMs: Int32) -> Data {
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000))
+            var descriptor = pollfd(fd: client, events: Int16(POLLIN | POLLHUP), revents: 0)
+            guard poll(&descriptor, 1, remainingMs) > 0 else { break }
+            let count = recv(client, &buffer, buffer.count, MSG_DONTWAIT)
+            if count > 0 {
+                result.append(contentsOf: buffer[0..<count])
+            } else {
+                break
+            }
+        }
+        return result
     }
 
     /// Leave the read half open, exactly as a hook waiting for permission does.

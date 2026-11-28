@@ -93,11 +93,12 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         XCTAssertTrue(recorder.snapshot().isEmpty)
     }
 
-    /// 审批条挂起时同理：`.stop` 不得清掉 waitingForApproval。
-    /// 它的回收出口是后续 task 的 600s quiet-expiry。
-    func testStopWhileWaitingForApprovalKeepsPhase() async {
+    /// 审批条挂起时同理：`.stop` 不得清掉 waitingForApproval，也不能吞掉
+    /// 落在通知窗口内的延迟审批提醒。它的回收出口是 600s quiet-expiry。
+    func testStopWhileWaitingForApprovalKeepsPhase() async throws {
         let store = SessionStore.shared
         await store.resetForTesting()
+        await store.setPermissionPromptNotificationDelayForTesting(50_000_000)  // 50ms
         let recorder = NotificationRecorder()
         let cancellable = store.completionNotificationsPublisher.sink { recorder.record($0) }
         defer { cancellable.cancel() }
@@ -119,6 +120,12 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         let session = await store.session(for: "approval")
         XCTAssertTrue(session?.phase.isWaitingForApproval == true)
         XCTAssertEqual(recorder.snapshot().count, notificationsBeforeStop)
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(
+            recorder.snapshot().count, 1,
+            "stop while still waiting for approval must preserve the delayed prompt notification"
+        )
     }
 
     /// opencode 自己应答权限（TUI 里点、另一个 client，或 `opencode run --auto`
@@ -140,20 +147,60 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         XCTAssertEqual(session?.phase, .processing)
     }
 
-    /// requestID 不匹配（Nook 自己的回复路径已推进 phase，或事件迟到）时必须
-    /// 幂等忽略，不能误伤仍在等待的审批。
-    func testPermissionRepliedWithUnknownRequestIdIsIgnored() async {
+    /// 等待超过 90s（例如 external_directory 没有 tool call，等待 120s 后在 TUI
+    /// 允许或拒绝）时，有效的审批决定必须刷新 lastActivity，否则下一次静默检查会
+    /// 立即把刚恢复的会话标为 idle。
+    func testPermissionRepliedRefreshesLastActivityAndSurvivesQuietRecheck() async {
         let store = SessionStore.shared
         await store.resetForTesting()
+
+        for (id, reply) in [("replied-allow-quiet", "once"), ("replied-reject-quiet", "reject")] {
+            await startProcessingSession(store, id: id)
+            await store.process(.opencodePermissionRequested(
+                sessionId: id, cwd: "/tmp/proj", permission: "external_directory",
+                requestId: "per_1", toolUseId: nil, input: [:], inputSummary: nil, alwaysPatterns: []))
+            await store.setLastActivityForTesting(sessionId: id, secondsAgo: 120)
+
+            await store.process(.opencodePermissionReplied(sessionId: id, requestId: "per_1", reply: reply))
+            await store.recheckAllSessionsForTesting()
+
+            let session = await store.session(for: id)
+            XCTAssertEqual(
+                session?.phase, .processing,
+                "valid permission reply (\(reply)) after 120s must refresh lastActivity and stay processing"
+            )
+        }
+    }
+
+    /// requestID 不匹配（Nook 自己的回复路径已推进 phase，或上一请求迟到）时必须
+    /// 幂等忽略：既不能误伤仍在等待的新审批（B），也不能取消 B 在通知窗口内的提醒。
+    func testPermissionRepliedWithUnknownRequestIdIsIgnored() async throws {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await store.setPermissionPromptNotificationDelayForTesting(50_000_000)  // 50ms
+        let recorder = NotificationRecorder()
+        let cancellable = store.completionNotificationsPublisher.sink { recorder.record($0) }
+        defer { cancellable.cancel() }
+
         await startProcessingSession(store, id: "replied-stale")
         await store.process(.opencodePermissionRequested(
             sessionId: "replied-stale", cwd: "/tmp/proj", permission: "bash",
-            requestId: "per_1", toolUseId: "call-1", input: [:], inputSummary: nil, alwaysPatterns: []))
+            requestId: "per_A", toolUseId: "call-1", input: [:], inputSummary: nil, alwaysPatterns: []))
+        await store.process(.opencodePermissionRequested(
+            sessionId: "replied-stale", cwd: "/tmp/proj", permission: "bash",
+            requestId: "per_B", toolUseId: "call-2", input: [:], inputSummary: nil, alwaysPatterns: []))
 
-        await store.process(.opencodePermissionReplied(sessionId: "replied-stale", requestId: "per_other", reply: "once"))
+        await store.process(.opencodePermissionReplied(sessionId: "replied-stale", requestId: "per_A", reply: "once"))
 
         let session = await store.session(for: "replied-stale")
         XCTAssertTrue(session?.phase.isWaitingForApproval == true)
+        XCTAssertEqual(session?.activePermission?.opencodeRequestId, "per_B")
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(
+            recorder.snapshot().count, 1,
+            "late reply for request A must not cancel request B's delayed prompt notification"
+        )
     }
 
     /// `.stop` 之后如果有一个 chat item 抢在第二条 `.stop` 之前把 phase
@@ -204,18 +251,118 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         XCTAssertEqual(recorder.snapshot().count, 2)
     }
 
-    /// question.rejected 后 .stop 能正常收尾（不再卡在 waitingForInput）。
+    /// question.rejected 后 .stop 能正常收尾（不再卡在 waitingForInput），且旧问题上下文被清空。
     func testQuestionRejectedThenStopEndsTurn() async {
         let store = SessionStore.shared
         await store.resetForTesting()
         await startProcessingSession(store, id: "qrej")
         await store.process(.opencodeWaitingForUserInput(
-            sessionId: "qrej", cwd: "/tmp/proj", toolUseId: "tool-1", questions: [], requestId: "que_1"))
+            sessionId: "qrej", cwd: "/tmp/proj", toolUseId: "tool-1", questions: [
+                QuestionItem(
+                    question: "Continue?",
+                    header: nil,
+                    options: [QuestionOption(label: "Yes", description: nil)],
+                    multiple: false,
+                    custom: true
+                )
+            ], requestId: "que_1"))
+        let waiting = await store.session(for: "qrej")
+        XCTAssertEqual(waiting?.pendingQuestionContext?.requestId, "que_1")
+
         await store.process(.opencodeProcessingStarted(sessionId: "qrej", cwd: "/tmp/proj"))
+        let resumed = await store.session(for: "qrej")
+        XCTAssertEqual(resumed?.phase, .processing)
+        XCTAssertNil(resumed?.pendingQuestionContext, "leaving waitingForInput must clear stale question context")
+
         await store.process(.opencodeStopped(sessionId: "qrej", cwd: "/tmp/proj"))
 
         let session = await store.session(for: "qrej")
         XCTAssertEqual(session?.phase, .idle)
+    }
+
+    /// 端到端链路：`question.asked` 打开问题后，TUI 发出 `question.rejected` 经
+    /// OpencodeHookAdapter → SessionStore → SessionMonitor 推送实时快照，
+    /// 面板按 sessionId 读取实时状态后立即退出并阻止旧请求再次提交。
+    func testExternalQuestionRejectedPropagatesToLiveSessionMonitorAndDismissesPanel() async throws {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+
+        let sessionId = "qrej-live-\(UUID().uuidString)"
+        let monitor = SessionMonitor()
+        var snapshots: [[SessionState]] = []
+        let waitingArrived = expectation(description: "SessionMonitor receives waitingForInput")
+        let rejectedArrived = expectation(description: "SessionMonitor receives processing after question.rejected")
+        var didSeeWaiting = false
+        var didSeeRejected = false
+        let cancellable = monitor.$instances.sink { instances in
+            snapshots.append(instances)
+            guard let live = QuestionPanelLiveState.liveSession(for: sessionId, in: instances) else { return }
+            if !didSeeWaiting, live.phase == .waitingForInput, live.pendingQuestionContext?.requestId == "que_live_1" {
+                didSeeWaiting = true
+                waitingArrived.fulfill()
+            } else if didSeeWaiting, !didSeeRejected, live.phase == .processing {
+                didSeeRejected = true
+                rejectedArrived.fulfill()
+            }
+        }
+        defer { cancellable.cancel() }
+
+        await startProcessingSession(store, id: sessionId)
+        await store.process(.opencodeWaitingForUserInput(
+            sessionId: sessionId,
+            cwd: "/tmp/proj",
+            toolUseId: "tool-live-1",
+            questions: [
+                QuestionItem(
+                    question: "Proceed?",
+                    header: nil,
+                    options: [QuestionOption(label: "Yes", description: nil)],
+                    multiple: false,
+                    custom: true
+                )
+            ],
+            requestId: "que_live_1"
+        ))
+        await fulfillment(of: [waitingArrived], timeout: 2)
+
+        let waitingLive = QuestionPanelLiveState.liveSession(for: sessionId, in: monitor.instances)
+        XCTAssertFalse(QuestionPanelLiveState.shouldDismiss(liveSession: waitingLive, activeRequestId: "que_live_1"))
+        XCTAssertTrue(QuestionPanelLiveState.canSubmit(
+            liveSession: waitingLive,
+            activeRequestId: "que_live_1",
+            supportsInlineAnswer: true
+        ))
+
+        let adapted = OpencodeHookAdapter.adapt(OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "question.rejected",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "cwd": AnyCodable("/tmp/proj"),
+                "requestID": AnyCodable("que_live_1"),
+            ]
+        ))
+        for event in adapted {
+            switch event {
+            case .sessionStart(let sid, let cwd, let provisional, let pid):
+                await store.process(.opencodeSessionStarted(sessionId: sid, cwd: cwd, provisional: provisional, pid: pid))
+            case .processingStarted(let sid, let cwd):
+                await store.process(.opencodeProcessingStarted(sessionId: sid, cwd: cwd))
+            default:
+                break
+            }
+        }
+        await fulfillment(of: [rejectedArrived], timeout: 2)
+
+        let rejectedLive = QuestionPanelLiveState.liveSession(for: sessionId, in: monitor.instances)
+        XCTAssertEqual(rejectedLive?.phase, .processing)
+        XCTAssertNil(rejectedLive?.pendingQuestionContext)
+        XCTAssertTrue(QuestionPanelLiveState.shouldDismiss(liveSession: rejectedLive, activeRequestId: "que_live_1"))
+        XCTAssertFalse(QuestionPanelLiveState.canSubmit(
+            liveSession: rejectedLive,
+            activeRequestId: "que_live_1",
+            supportsInlineAnswer: true
+        ))
     }
 
     /// status=busy（processingStarted）也必须重新武装通知闩锁（TUI 轮次路径）。

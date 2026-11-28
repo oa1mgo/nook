@@ -20,7 +20,9 @@ import OSLog
 import SwiftUI
 
 struct QuestionPanelView: View {
-    let session: SessionState
+    let sessionId: String
+    let initialSession: SessionState
+    @ObservedObject var sessionMonitor: SessionMonitor
     let replyProvider: QuestionReplyProvider
     @ObservedObject var viewModel: NotchViewModel
     let onClose: () -> Void
@@ -31,6 +33,8 @@ struct QuestionPanelView: View {
     @State private var selectedAnswers: [Int: Set<String>] = [:]
     @State private var isSending: Bool = false
     @State private var errorMessage: String?
+    @State private var activeRequestId: String?
+    @State private var hasClosed: Bool = false
     /// Manual focus tracking for option rows — not using @FocusState because
     /// NSPanel doesn't participate in SwiftUI's focus chain reliably.
     @State private var focusedOptionIndex: Int = 0
@@ -41,6 +45,31 @@ struct QuestionPanelView: View {
     /// and Tab can programmatically activate it.
     @FocusState private var isTextFieldFocused: Bool
     @State private var localMonitor: Any?
+
+    init(
+        sessionId: String,
+        initialSession: SessionState,
+        sessionMonitor: SessionMonitor,
+        replyProvider: QuestionReplyProvider,
+        viewModel: NotchViewModel,
+        onClose: @escaping () -> Void
+    ) {
+        self.sessionId = sessionId
+        self.initialSession = initialSession
+        self._sessionMonitor = ObservedObject(wrappedValue: sessionMonitor)
+        self.replyProvider = replyProvider
+        self._viewModel = ObservedObject(wrappedValue: viewModel)
+        self.onClose = onClose
+        self._activeRequestId = State(initialValue: initialSession.pendingQuestionContext?.requestId)
+    }
+
+    private var liveSession: SessionState? {
+        QuestionPanelLiveState.liveSession(for: sessionId, in: sessionMonitor.instances)
+    }
+
+    private var session: SessionState {
+        liveSession ?? initialSession
+    }
 
     private var context: AskUserQuestionContext? { session.pendingQuestionContext }
 
@@ -74,10 +103,14 @@ struct QuestionPanelView: View {
                     .padding(.bottom, 8)
             }
         }
-        .onAppear { loadPendingQuestions() }
-        // [SSOT] Close only when the agent actually advances the phase.
-        .onChange(of: session.phase) { _, newPhase in
-            if newPhase != .waitingForInput { onClose() }
+        .onAppear {
+            syncWithLiveSession(instances: sessionMonitor.instances, isInitialAppear: true)
+        }
+        // [SSOT] Observe live store snapshots by sessionId so external
+        // question.rejected / question.replied / session removal closes the
+        // panel even though the navigation route holds an entry snapshot.
+        .onReceive(sessionMonitor.$instances) { instances in
+            syncWithLiveSession(instances: instances, isInitialAppear: false)
         }
     }
 
@@ -96,7 +129,7 @@ struct QuestionPanelView: View {
             trailingIcon: nil,
             primaryTextColor: .white,
             isFocused: false,
-            action: onClose
+            action: closeIfNeeded
         )
         .padding(.bottom, 6)
     }
@@ -298,6 +331,14 @@ struct QuestionPanelView: View {
     }
 
     private var canSend: Bool {
+        guard !hasClosed,
+              QuestionPanelLiveState.canSubmit(
+                  liveSession: liveSession,
+                  activeRequestId: activeRequestId,
+                  supportsInlineAnswer: replyProvider.supportsInlineAnswer
+              ) else {
+            return false
+        }
         guard !pendingQuestions.isEmpty else {
             DebugLog.shared.write("[question-send] canSend=false: pendingQuestions.isEmpty")
             return false
@@ -347,8 +388,29 @@ struct QuestionPanelView: View {
 
     // MARK: - Actions
 
-    private func loadPendingQuestions() {
-        pendingQuestions = (context?.questions ?? []).enumerated().map { i, q in
+    private func syncWithLiveSession(instances: [SessionState], isInitialAppear: Bool) {
+        let live = QuestionPanelLiveState.liveSession(for: sessionId, in: instances)
+        if QuestionPanelLiveState.shouldDismiss(liveSession: live, activeRequestId: activeRequestId) {
+            closeIfNeeded()
+            return
+        }
+        if activeRequestId == nil, let liveRequestId = live?.pendingQuestionContext?.requestId {
+            activeRequestId = liveRequestId
+        }
+        if isInitialAppear || pendingQuestions.isEmpty {
+            loadPendingQuestions(from: live?.pendingQuestionContext ?? context)
+        }
+    }
+
+    private func closeIfNeeded() {
+        guard !hasClosed else { return }
+        hasClosed = true
+        removeKeyboardMonitor()
+        onClose()
+    }
+
+    private func loadPendingQuestions(from questionContext: AskUserQuestionContext?) {
+        pendingQuestions = (questionContext?.questions ?? []).enumerated().map { i, q in
             PendingQuestion(
                 id: "q\(i)",
                 questionText: q.question,
@@ -532,13 +594,25 @@ struct QuestionPanelView: View {
     }
 
     private func sendAnswers() {
+        let live = liveSession
+        guard !hasClosed,
+              QuestionPanelLiveState.canSubmit(
+                  liveSession: live,
+                  activeRequestId: activeRequestId,
+                  supportsInlineAnswer: replyProvider.supportsInlineAnswer
+              ),
+              let liveContext = live?.pendingQuestionContext else {
+            DebugLog.shared.write("[question-send] BLOCKED stale/inactive session=\(sessionId.prefix(8)) livePhase=\(String(describing: live?.phase)) activeRequestID=\(activeRequestId ?? "<nil>") liveRequestID=\(live?.pendingQuestionContext?.requestId ?? "<nil>")")
+            closeIfNeeded()
+            return
+        }
         guard canSend, !isSending else {
             DebugLog.shared.write("[question-send] BLOCKED canSend=\(canSend) isSending=\(isSending) currentIndex=\(currentIndex)")
             return
         }
         isSending = true
         errorMessage = nil
-        DebugLog.shared.write("[question-send] START session=\(session.sessionId.prefix(8)) requestID=\(context?.requestId ?? "<nil>") questions=\(pendingQuestions.count) answers=\(freeTexts)")
+        DebugLog.shared.write("[question-send] START session=\(sessionId.prefix(8)) requestID=\(liveContext.requestId ?? "<nil>") questions=\(pendingQuestions.count) answers=\(freeTexts)")
 
         // Build [[String]] — one inner array per question.
         // For single-select: custom text replaces any option selection.
@@ -564,14 +638,14 @@ struct QuestionPanelView: View {
 
         Task {
             do {
-                DebugLog.shared.write("[question-send] calling replyProvider.sendAnswer requestID=\(context?.requestId ?? "<nil>") answers=\(answers)")
+                DebugLog.shared.write("[question-send] calling replyProvider.sendAnswer requestID=\(liveContext.requestId ?? "<nil>") answers=\(answers)")
                 try await replyProvider.sendAnswer(
-                    sessionId: session.sessionId,
-                    requestId: context?.requestId,
-                    questions: context?.questions ?? [],
+                    sessionId: sessionId,
+                    requestId: liveContext.requestId,
+                    questions: liveContext.questions,
                     answers: answers
                 )
-                // Transport is fire-and-forget; the .onChange(phase) is the SSOT
+                // Transport is fire-and-forget; the live phase observer is the SSOT
                 // for closing. Optimistic close here as a backup (idempotent).
                 DebugLog.shared.write("[question-send] OK — closing notch")
                 await MainActor.run { viewModel.notchClose(restorePreviousApp: false) }
@@ -586,6 +660,10 @@ struct QuestionPanelView: View {
     }
 
     private func goToTerminal() {
+        guard !QuestionPanelLiveState.shouldDismiss(liveSession: liveSession, activeRequestId: activeRequestId) else {
+            closeIfNeeded()
+            return
+        }
         Task {
             if let fallback = replyProvider as? TerminalFallbackProvider {
                 let ok = await fallback.focusTerminalForAnswer(session: session)

@@ -18,15 +18,16 @@
 //                                sessions; `provisional` = guessed via
 //                                session.list() fallback)
 //    session.status            → processingStarted on busy / retry;
-//                                stop on idle (turn end on opencode >= 1.18;
-//                                older versions fired idle between tool steps,
-//                                so <= 1.17 is NOT supported by this path —
+//                                stop on idle (all versions — in opencode
+//                                v1.15.13, v1.17.20, and v1.19.x,
+//                                SessionStatus.set(idle) publishes
+//                                session.status=idle and deprecated
+//                                session.idle 1:1 from the same call;
 //                                see handleSessionStatus)
-//    session.idle              → stop (legacy canonical signal; deprecated in
-//                                the v1.19 schema and may be LOST — 陷阱 4.
-//                                `session.status=idle` is published from the
-//                                same SessionStatus.set() call, so it is the
-//                                safer redundant end signal)
+//    session.idle              → stop (legacy redundant end signal; already
+//                                marked deprecated in v1.15.13+ and may be
+//                                LOST — 陷阱 4. Published 1:1 alongside
+//                                `session.status=idle` from SessionStatus.set())
 //    question.asked            → waitingForUserInput (PRIMARY; carries the
 //                                `que_` requestId needed to answer)
 //    question.replied          → processingStarted (user answered, in Nook or TUI)
@@ -702,14 +703,17 @@ final class OpencodeHookAdapter: @unchecked Sendable {
             Self.logNotice("→ processingStarted (session.status=busy) session=\(sessionId) cwd=\(cwd)")
             return [.processingStarted(sessionId: sessionId, cwd: cwd)]
         case "idle":
-            // v1.19 source: SessionStatus.set(idle) publishes session.status=idle
-            // and session.idle from the same call (1:1). session.idle is
-            // deprecated, so status=idle is the canonical end signal too.
+            // Upstream source (verified on v1.15.13, v1.17.20, and v1.19.x):
+            // SessionStatus.set(idle) publishes session.status=idle and
+            // deprecated session.idle back-to-back in the same call (1:1).
+            // Emit .stop unconditionally across versions so losing either
+            // packet still ends the turn.
             //
-            // Deliberately no cleanupState() here: on older opencode versions
-            // status=idle fires between tool steps, and clearing per-step buffers
-            // would drop in-flight text. cleanupState stays on the legacy
-            // session.idle path.
+            // Deliberately keep cleanupState() on handleSessionIdle rather than
+            // clearing here: if session.idle arrives right after status=idle (or
+            // if a custom/unverified older build ever emits status=idle early),
+            // per-session buffers and metadata remain intact until the legacy
+            // idle cleanup runs.
             //
             // The phase guard lives in SessionStore.processOpencodeStop: adapter
             // has no phase state and must emit unconditionally.

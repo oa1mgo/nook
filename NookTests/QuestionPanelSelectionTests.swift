@@ -115,4 +115,93 @@ final class QuestionPanelSelectionTests: XCTestCase {
     func testRowKeyHintForMultiSelect() {
         XCTAssertEqual(QuestionSelection.rowKeyHint(for: question(multiple: true)), "Space 选中")
     }
+
+    // MARK: - QuestionPanelLiveState
+
+    private func makeQuestionSession(
+        id: String = "ses_q",
+        phase: SessionPhase,
+        requestId: String? = "que_1",
+        withQuestions: Bool = true
+    ) -> SessionState {
+        let context: AskUserQuestionContext? = withQuestions
+            ? AskUserQuestionContext(
+                sessionId: id,
+                toolUseId: "call_1",
+                questions: [
+                    QuestionItem(
+                        question: "Pick one",
+                        header: nil,
+                        options: [QuestionOption(label: "A", description: nil)],
+                        multiple: false,
+                        custom: true
+                    )
+                ],
+                requestId: requestId,
+                provider: .opencode
+            )
+            : nil
+        return SessionState(
+            sessionId: id,
+            provider: .opencode,
+            cwd: "/tmp/proj",
+            phase: phase,
+            pendingQuestionContext: context
+        )
+    }
+
+    func testLiveStateStaysOpenWhileWaitingForSameRequest() {
+        let live = makeQuestionSession(phase: .waitingForInput, requestId: "que_1")
+        let resolved = QuestionPanelLiveState.liveSession(for: "ses_q", in: [live])
+        XCTAssertEqual(resolved?.sessionId, "ses_q")
+        XCTAssertFalse(QuestionPanelLiveState.shouldDismiss(liveSession: resolved, activeRequestId: "que_1"))
+        XCTAssertTrue(QuestionPanelLiveState.canSubmit(
+            liveSession: resolved,
+            activeRequestId: "que_1",
+            supportsInlineAnswer: true
+        ))
+    }
+
+    func testLiveStateDismissesAndBlocksSubmitWhenExternallyRejected() {
+        // After question.rejected, SessionStore advances phase to .processing
+        // and clears pendingQuestionContext.
+        let rejected = makeQuestionSession(phase: .processing, requestId: nil, withQuestions: false)
+        XCTAssertTrue(QuestionPanelLiveState.shouldDismiss(liveSession: rejected, activeRequestId: "que_1"))
+        XCTAssertFalse(QuestionPanelLiveState.canSubmit(
+            liveSession: rejected,
+            activeRequestId: "que_1",
+            supportsInlineAnswer: true
+        ))
+    }
+
+    func testLiveStateDismissesAndBlocksSubmitWhenSessionRemoved() {
+        let resolved = QuestionPanelLiveState.liveSession(for: "ses_q", in: [])
+        XCTAssertNil(resolved)
+        XCTAssertTrue(QuestionPanelLiveState.shouldDismiss(liveSession: resolved, activeRequestId: "que_1"))
+        XCTAssertFalse(QuestionPanelLiveState.canSubmit(
+            liveSession: resolved,
+            activeRequestId: "que_1",
+            supportsInlineAnswer: true
+        ))
+    }
+
+    func testLiveStateDismissesAndBlocksSubmitWhenReplacedByNewerRequest() {
+        let newer = makeQuestionSession(phase: .waitingForInput, requestId: "que_2")
+        XCTAssertTrue(QuestionPanelLiveState.shouldDismiss(liveSession: newer, activeRequestId: "que_1"))
+        XCTAssertFalse(QuestionPanelLiveState.canSubmit(
+            liveSession: newer,
+            activeRequestId: "que_1",
+            supportsInlineAnswer: true
+        ))
+    }
+
+    func testLiveStateAllowsDefensivePathUntilPrimaryRequestArrives() {
+        let primaryArrived = makeQuestionSession(phase: .waitingForInput, requestId: "que_1")
+        XCTAssertFalse(QuestionPanelLiveState.shouldDismiss(liveSession: primaryArrived, activeRequestId: nil))
+        XCTAssertTrue(QuestionPanelLiveState.canSubmit(
+            liveSession: primaryArrived,
+            activeRequestId: nil,
+            supportsInlineAnswer: true
+        ))
+    }
 }
