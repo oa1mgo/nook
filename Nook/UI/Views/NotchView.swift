@@ -34,6 +34,10 @@ struct NotchView: View {
     @StateObject private var performanceMonitor = PerformanceMonitor()
     @ObservedObject private var updateManager = UpdateManager.shared
     @State private var previousPendingIds: Set<String> = []
+    // Pending auto-expand for a permission prompt. Automated runners can
+    // reply within a few milliseconds, so we wait briefly and re-validate
+    // instead of flashing the notch open for an already-resolved request.
+    @State private var permissionAutoExpandTask: Task<Void, Never>?
     @State private var previousWaitingForInputIds: Set<String> = []
     @State private var previousCompletionNotificationMarkers: [String: Date] = [:]
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
@@ -247,6 +251,14 @@ struct NotchView: View {
             if !viewModel.hasPhysicalNotch {
                 isVisible = true
             }
+            // Listen for toggle peek notification
+            NotificationCenter.default.addObserver(
+                forName: .togglePeekNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                self.handleTogglePeek()
+            }
         }
         .onChange(of: viewModel.status) { oldStatus, newStatus in
             handleStatusChange(from: oldStatus, to: newStatus)
@@ -283,6 +295,9 @@ struct NotchView: View {
         }
         .onChange(of: expansionWidth) { _, newValue in
             viewModel.closedNotchExpansionWidth = newValue
+        }
+        .onChange(of: activityCoordinator.peekNotification) { _, _ in
+            handlePeekNotificationChange()
         }
     }
 
@@ -679,7 +694,8 @@ struct NotchView: View {
                     vibeGlowEnabled: vibeGlowEnabled,
                     notchAppearanceStyleRaw: notchAppearanceStyleRaw,
                     artworkData: musicManager.playbackState.artworkData,
-                    isBouncing: isBouncing
+                    isBouncing: isBouncing,
+                    peekNotification: activityCoordinator.peekNotification
                 ),
                 openAnimation: openAnimation,
                 closeAnimation: closeAnimation
@@ -731,6 +747,12 @@ struct NotchView: View {
                             removal: .opacity.animation(.easeOut(duration: 0.15))
                         )
                     )
+            }
+
+            // Peek notification (boringNotch style: shown below notch, only in closed state)
+            if activityCoordinator.peekNotification.show && viewModel.status == .closed {
+                peekNotificationView
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
     }
@@ -1150,21 +1172,43 @@ struct NotchView: View {
             // click/keystroke — so we always steal focus here, even if
             // a terminal is visible on the current space. Questions are
             // excluded (handleWaitingForInputChange owns that path).
+            //
+            // Automated runners (e.g. agent-ex) reply `once` within a few
+            // milliseconds, so expanding on the raw event would flash the
+            // notch for a request that is already gone. Schedule a short
+            // grace period and re-validate against live session state.
             let newPermissionSession = sessions
                 .filter { $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval }
                 .filter { newPendingIds.contains($0.stableId) }
                 .max(by: { $0.lastActivity < $1.lastActivity })
-            if let permissionSession = newPermissionSession,
-               !isCurrentlyViewingWaitingChat,
-               !isAlreadyShowingPermissionChat(for: permissionSession) {
-                viewModel.notchOpen(reason: .notification)
-                viewModel.pushTo(.chat(permissionSession))
-            } else if newPermissionSession != nil {
-                viewModel.notchOpen(reason: .notification)
+            if let permissionSession = newPermissionSession {
+                schedulePermissionAutoExpand(for: permissionSession)
             }
         }
 
         previousPendingIds = currentIds
+    }
+
+    /// Deferred permission auto-expand. Requests answered inside the grace
+    /// period (automated permission runners reply in 3-5ms) never steal
+    /// focus; requests still pending after it open the notch as before.
+    private func schedulePermissionAutoExpand(for session: SessionState) {
+        permissionAutoExpandTask?.cancel()
+        let sessionId = session.sessionId
+        permissionAutoExpandTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, viewModel.status == .closed else { return }
+            guard let liveSession = sessionMonitor.instances.first(where: { $0.sessionId == sessionId }),
+                  liveSession.phase.isWaitingForApproval || liveSession.phase.isWaitingForTerminalApproval
+            else { return }
+
+            if !isCurrentlyViewingWaitingChat && !isAlreadyShowingPermissionChat(for: liveSession) {
+                viewModel.notchOpen(reason: .notification)
+                viewModel.pushTo(.chat(liveSession))
+            } else {
+                viewModel.notchOpen(reason: .notification)
+            }
+        }
     }
 
     /// Idempotency guard for permission auto-expand: if the notch is
@@ -1251,6 +1295,11 @@ struct NotchView: View {
                 // Trigger a UI update to re-evaluate hasWaitingForInput
                 handleProcessingChange()
             }
+
+            // Show peek notification if music is playing (agent completion would be hidden by music)
+            if showMusicActivity {
+                activityCoordinator.showAgentStatusPeek(message: "Agent done", duration: 3.0)
+            }
         }
 
         previousWaitingForInputIds = currentIds
@@ -1306,6 +1355,92 @@ struct NotchView: View {
         }
 
         return false
+    }
+
+    // MARK: - Peek Notification
+
+    @ViewBuilder
+    private var peekNotificationView: some View {
+        let peek = activityCoordinator.peekNotification
+
+        HStack(spacing: 6) {
+            Image(systemName: peek.icon)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(peekColor)
+
+            Text(peek.message)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.white.opacity(0.7))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            Capsule()
+                .fill(peekBackgroundColor)
+        )
+        .padding(.bottom, 6)
+    }
+
+    private var peekColor: Color {
+        switch activityCoordinator.peekNotification.type {
+        case .agentStatus:
+            return TerminalColors.green
+        case .musicStatus:
+            return Color(red: 0.8, green: 0.6, blue: 1.0)
+        }
+    }
+
+    private var peekBackgroundColor: Color {
+        Color.white.opacity(0.12)
+    }
+
+    private func handlePeekNotificationChange() {
+        // Keep notch visible when showing peek
+        if activityCoordinator.peekNotification.show {
+            isVisible = true
+        }
+    }
+
+    private func handleTogglePeek() {
+        // If showing, hide it
+        if activityCoordinator.peekNotification.show {
+            activityCoordinator.hidePeek()
+            return
+        }
+
+        // If agent is processing, show music peek
+        if isAnyProcessing {
+            showMusicPeek()
+        } else {
+            // Agent idle, show agent status
+            showAgentStatusPeek()
+        }
+    }
+
+    private func showMusicPeek() {
+        guard musicManager.isVisible else { return }
+
+        let title = musicManager.playbackState.title
+        let artist = musicManager.playbackState.artist
+        let message: String
+        if !title.isEmpty && !artist.isEmpty {
+            message = "\(title) - \(artist)"
+        } else if !title.isEmpty {
+            message = title
+        } else if !artist.isEmpty {
+            message = artist
+        } else {
+            message = "Music"
+        }
+
+        activityCoordinator.showMusicStatusPeek(message: message, duration: 2.0)
+    }
+
+    private func showAgentStatusPeek() {
+        let message = isAnyProcessing ? "Agent running" : "Agent ready"
+        let icon = isAnyProcessing ? "cpu" : "checkmark.circle.fill"
+        activityCoordinator.showPeek(type: .agentStatus, message: message, icon: icon, duration: 2.0)
     }
 }
 

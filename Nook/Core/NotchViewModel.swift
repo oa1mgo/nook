@@ -901,6 +901,8 @@ class NotchViewModel: ObservableObject {
             if contentType != .menu {
                 toggleMenu()
             }
+        case .togglePeek:
+            NotificationCenter.default.post(name: .togglePeekNotification, object: nil)
         }
     }
 

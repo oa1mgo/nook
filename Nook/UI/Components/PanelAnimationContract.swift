@@ -154,6 +154,10 @@ struct PanelAnimationInputs: Equatable {
     /// Carousel bounce state (one-shot spring on agent switch).
     /// `.spring(response: 0.3, dampingFraction: 0.5)` — pure visual.
     var isBouncing: Bool
+
+    /// Peek notification capsule shown below the closed notch.
+    /// `.smooth` — same family as the other visual activity badges.
+    var peekNotification: PeekNotification
 }
 
 extension View {
@@ -212,6 +216,7 @@ extension View {
             .animation(.smooth, value: inputs.hasWaitingForInput)
             .animation(.smooth, value: inputs.showMusicActivity)
             .animation(.smooth, value: inputs.vibeGlowEnabled)
+            .animation(.smooth, value: inputs.peekNotification)
 
             // ─── Appearance style (background transition only) ───────
             // When `notchAppearanceStyleRaw` changes (user picks a

@@ -22,6 +22,9 @@ struct ShortcutSettingsView: View {
     private var visibleActions: [ShortcutAction] {
         ShortcutAction.allCases
     }
+
+    /// Focus index of the "Restore Defaults" row: 1 Back + N action rows.
+    private var resetRowIndex: Int { visibleActions.count + 1 }
     @State private var isResetHovered = false
     @State private var didAppear = false
 
@@ -75,7 +78,7 @@ struct ShortcutSettingsView: View {
                 // Reset row
                 Group {
                     if showResetConfirm {
-                        let isFocus = viewModel.settingsFocusedIndex == 8
+                        let isFocus = viewModel.settingsFocusedIndex == resetRowIndex
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle")
                                 .font(.system(size: 12))
@@ -131,7 +134,7 @@ struct ShortcutSettingsView: View {
                         )
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     } else {
-                        let isFocus = viewModel.settingsFocusedIndex == 8
+                        let isFocus = viewModel.settingsFocusedIndex == resetRowIndex
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showResetConfirm = true
@@ -186,14 +189,14 @@ struct ShortcutSettingsView: View {
             let i = viewModel.settingsFocusedIndex
             if i == 0 {
                 viewModel.navigateBack()
-            } else if i >= 1 && i <= 7 {
+            } else if i >= 1 && i <= visibleActions.count {
                 let actions = visibleActions
                 let idx = i - 1
                 guard idx < actions.count else { return }
                 if recordingAction == nil {
                     recordingAction = actions[idx]
                 }
-            } else if i == 8 {
+            } else if i == resetRowIndex {
                 if showResetConfirm {
                     store.resetToDefaults()
                     showResetConfirm = false

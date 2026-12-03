@@ -642,3 +642,17 @@ permission 主链路在初版基础上发现三个回归：
 - [ ] 点击 `Always allow bash *` → tool 放行 + 后续 bash 不再弹
 - [ ] 升级 Nook 到新版（带新 plugin）后，重启 Nook → `~/.config/opencode/plugins/nook/index.js` 自动更新
 - [ ] `/tmp/nook-command.sock` 存在
+
+---
+
+## 2026-12-01 补丁：permission auto-expand 加 250ms 静默期
+
+**问题**：自动化 runner（agent-ex 等）在 `permission.asked` 后 3-5ms 就回 `reply=once`，但 `handlePendingSessionsChange` 收到 asked 事件立刻 `notchOpen + pushTo(.chat)`，导致 notch 为一个已解决的请求闪现展开（日志证据：`16:50:38` / `16:53:32` 两次 `external_directory` 请求，asked 后 3ms replied，notch 仍展开）。
+
+**修复**：`NotchView.schedulePermissionAutoExpand(for:)`（NotchView.swift:1195-1218）。收到新 pending 后不直接展开，而是 250ms 后重新校验：
+
+- 会话已离开 `isWaitingForApproval` / `isWaitingForTerminalApproval` → 放弃（不展开、不抢焦点）
+- 仍 pending → 按原逻辑 `notchOpen + pushTo(.chat)`
+- 期间用户手动打开 notch（`status != .closed`）→ 放弃
+
+人类审批不可能在 250ms 内完成，因此正常流程只多 250ms 延迟（无感）；连续多个请求取消上一个 Task，以最新为准。
