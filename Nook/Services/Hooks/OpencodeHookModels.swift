@@ -37,6 +37,10 @@ enum OpencodeSessionEvent: Sendable {
     /// resuming the guessed one. `pid` is the plugin-injected instance pid
     /// used to match provisional entries against real session.created events.
     case sessionStart(sessionId: String, cwd: String, provisional: Bool = false, pid: Int? = nil)
+    /// The opencode session's display title (auto-generated name). Emitted on
+    /// session.created and every later session.updated, since opencode renames
+    /// the session after the first turn.
+    case sessionTitle(sessionId: String, title: String)
     case userPromptSubmitted(sessionId: String, cwd: String, prompt: String?, messageId: String? = nil)
     case processingStarted(sessionId: String, cwd: String)
     /// OpenCode is showing an ask_user_question dialog. `requestId` is the

@@ -121,7 +121,7 @@ final class OpencodeChatItemAdapter: @unchecked Sendable {
              .assistantText, .assistantTextStreaming, .assistantStreamingCancelled,
              .preTool, .postTool, .image:
             return true
-        case .sessionStart, .processingStarted, .waitingForUserInput, .stop,
+        case .sessionStart, .sessionTitle, .processingStarted, .waitingForUserInput, .stop,
              .permissionAsked, .permissionReplied, .serverPortReceived,
              .subagentStarted, .subagentToolExecuted, .subagentToolCompleted, .subagentStopped:
             return false
@@ -291,7 +291,7 @@ final class OpencodeChatItemAdapter: @unchecked Sendable {
                 mutation: .insert, provider: .opencode
             )]
 
-        case .sessionStart, .processingStarted, .waitingForUserInput, .stop,
+        case .sessionStart, .sessionTitle, .processingStarted, .waitingForUserInput, .stop,
              .permissionAsked, .permissionReplied, .serverPortReceived,
              .subagentStarted, .subagentToolExecuted, .subagentToolCompleted, .subagentStopped:
             return []

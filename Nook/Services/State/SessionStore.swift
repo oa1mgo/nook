@@ -268,6 +268,9 @@ actor SessionStore {
         case .opencodeSessionStarted(let sessionId, let cwd, let provisional, let pid):
             processOpencodeSessionStart(sessionId: sessionId, cwd: cwd, provisional: provisional, pid: pid)
 
+        case .opencodeSessionTitle(let sessionId, let title):
+            processOpencodeSessionTitle(sessionId: sessionId, title: title)
+
         case .opencodeProcessingStarted(let sessionId, let cwd):
             processOpencodeProcessingStarted(sessionId: sessionId, cwd: cwd)
 
@@ -1062,6 +1065,28 @@ actor SessionStore {
             scheduleOpencodeServerPortProbe()
         }
 
+        publishState()
+    }
+
+    /// OpenCode's `info.title` is the session's display name (generated after
+    /// the first turn). Store it as the conversation summary so the session
+    /// list / peek show the real name instead of the cwd directory name.
+    private func processOpencodeSessionTitle(sessionId: String, title: String) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "sessionTitle") else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var session = sessions[sessionId],
+              session.conversationInfo.summary != trimmed else { return }
+        let existing = session.conversationInfo
+        session.conversationInfo = ConversationInfo(
+            summary: trimmed,
+            lastMessage: existing.lastMessage,
+            lastMessageRole: existing.lastMessageRole,
+            lastToolName: existing.lastToolName,
+            firstUserMessage: existing.firstUserMessage,
+            lastUserMessageDate: existing.lastUserMessageDate,
+            usage: existing.usage
+        )
+        sessions[sessionId] = session
         publishState()
     }
 

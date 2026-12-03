@@ -630,12 +630,20 @@ final class OpencodeHookAdapter: @unchecked Sendable {
         lock.unlock()
 
         let pid = instancePid(from: props)
+        // `info.title` is the session's display name (opencode generates it
+        // after the first turn, so session.updated carries it later too).
+        let title = (info?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var events: [OpencodeSessionEvent] = []
         if isNew && !recentlyStopped {
             Self.logNotice("→ sessionStart (first sighting) session=\(sessionId) cwd=\(cwd)")
-            return [.sessionStart(sessionId: sessionId, cwd: cwd, pid: pid)]
+            events.append(.sessionStart(sessionId: sessionId, cwd: cwd, pid: pid))
+        } else {
+            Self.logNotice("→ session.updated (known) session=\(sessionId) cwd=\(cwd) recentlyStopped=\(recentlyStopped)")
         }
-        Self.logNotice("→ session.updated (known) session=\(sessionId) cwd=\(cwd) recentlyStopped=\(recentlyStopped)")
-        return []
+        if let title, !title.isEmpty {
+            events.append(.sessionTitle(sessionId: sessionId, title: title))
+        }
+        return events
     }
 
     /// Handle a `session.started` event emitted by the plugin when an opencode

@@ -143,4 +143,62 @@ final class OpencodeHookAdapterSessionStartedTests: XCTestCase {
         XCTAssertFalse(provisional, "session.created must not be provisional")
         XCTAssertEqual(pid, 4242)
     }
+
+    /// `info.title` is opencode's session display name — it must reach
+    /// SessionStore, otherwise the peek falls back to the cwd directory name.
+    func testSessionCreatedEmitsTitle() {
+        let sessionId = "ses_title_\(UUID().uuidString)"
+        let envelope = OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "session.created",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "info": AnyCodable([
+                    "directory": "/tmp/test-project",
+                    "title": "Fix peek status",
+                ]),
+            ]
+        )
+        let events = OpencodeHookAdapter.adapt(envelope)
+        XCTAssertTrue(events.contains { event in
+            if case .sessionTitle(let sid, let title) = event {
+                return sid == sessionId && title == "Fix peek status"
+            }
+            return false
+        }, "session.created should forward info.title, got \(events)")
+    }
+
+    /// opencode generates the title after the first turn and then emits
+    /// `session.updated` — a known session must still get the new title.
+    func testSessionUpdatedEmitsTitleForKnownSession() {
+        let sessionId = "ses_title_update_\(UUID().uuidString)"
+        let created = OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "session.created",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "info": AnyCodable(["directory": "/tmp/test-project"]),
+            ]
+        )
+        _ = OpencodeHookAdapter.adapt(created)
+
+        let updated = OpencodeHookEnvelope(
+            origin: "opencode",
+            type: "session.updated",
+            properties: [
+                "sessionID": AnyCodable(sessionId),
+                "info": AnyCodable([
+                    "directory": "/tmp/test-project",
+                    "title": "Implement live peek",
+                ]),
+            ]
+        )
+        let events = OpencodeHookAdapter.adapt(updated)
+        XCTAssertTrue(events.contains { event in
+            if case .sessionTitle(let sid, let title) = event {
+                return sid == sessionId && title == "Implement live peek"
+            }
+            return false
+        }, "session.updated should forward info.title, got \(events)")
+    }
 }
