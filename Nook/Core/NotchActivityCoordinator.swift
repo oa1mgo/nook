@@ -46,6 +46,10 @@ struct PeekNotification: Equatable {
     var message: String = ""
     var icon: String = "checkmark.circle.fill"
     var persistent: Bool = false
+    /// How long the peek stays visible before auto-hiding.
+    var duration: TimeInterval = 3.0
+    /// Provider whose logo should be shown instead of `icon`.
+    var provider: SessionProvider?
 
     static let empty = PeekNotification()
 }
@@ -134,7 +138,8 @@ class NotchActivityCoordinator: ObservableObject {
         message: String = "",
         icon: String = "checkmark.circle.fill",
         duration: TimeInterval = 3.0,
-        persistent: Bool = false
+        persistent: Bool = false,
+        provider: SessionProvider? = nil
     ) {
         withAnimation(.smooth) {
             peekNotification = PeekNotification(
@@ -142,14 +147,35 @@ class NotchActivityCoordinator: ObservableObject {
                 type: type,
                 message: message,
                 icon: icon,
-                persistent: persistent
+                persistent: persistent,
+                duration: duration,
+                provider: provider
             )
         }
     }
 
     /// Show agent status peek notification (e.g., agent running)
-    func showAgentStatusPeek(message: String = "Agent", duration: TimeInterval = 3.0) {
-        showPeek(type: .agentStatus, message: message, icon: "cpu", duration: duration)
+    func showAgentStatusPeek(
+        message: String = "Agent",
+        duration: TimeInterval = 3.0,
+        provider: SessionProvider? = nil
+    ) {
+        showPeek(
+            type: .agentStatus,
+            message: message,
+            icon: "cpu",
+            duration: duration,
+            provider: provider
+        )
+    }
+
+    /// In-place refresh for the live agent peek: update the text and provider
+    /// without replaying the appearance animation. The assignment still runs
+    /// `didSet` → `schedulePeekHide()`, which restarts the 3s auto-hide timer.
+    func updateLiveAgentPeek(message: String, provider: SessionProvider?) {
+        guard peekNotification.show, peekNotification.type == .agentStatus else { return }
+        peekNotification.message = message
+        peekNotification.provider = provider
     }
 
     /// Show music status peek notification
@@ -163,27 +189,6 @@ class NotchActivityCoordinator: ObservableObject {
         withAnimation(.smooth) {
             peekNotification = .empty
         }
-    }
-
-    /// Toggle peek notification (show opposite of current state)
-    func togglePeek() {
-        if peekNotification.show {
-            hidePeek()
-        } else {
-            // Toggle to the opposite type based on what's currently running
-            if isAnyProcessing {
-                showMusicStatusPeek()
-            } else {
-                showAgentStatusPeek()
-            }
-        }
-    }
-
-    /// Check if any agent is processing
-    private var isAnyProcessing: Bool {
-        // This would need to be connected to the session monitor
-        // For now, return false and let the caller decide
-        false
     }
 
     // MARK: - Private
@@ -213,9 +218,9 @@ class NotchActivityCoordinator: ObservableObject {
         if peekNotification.persistent { return }
 
         let currentType = peekNotification.type
+        let duration = peekNotification.duration
         peekTask = Task { [weak self] in
-            // Default duration is 3 seconds
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(duration))
             guard let self = self, !Task.isCancelled else { return }
 
             // Only hide if still showing the same type
