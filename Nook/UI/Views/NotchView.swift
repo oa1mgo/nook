@@ -1148,6 +1148,11 @@ struct NotchView: View {
             // live cursor) so reopening the panel doesn't revive a stale one.
             livePeekCursor = nil
             activityCoordinator.hidePeek()
+            // A pending grace-window expansion must not reopen the panel
+            // after the user already opened and dismissed it.
+            permissionAutoExpandTask?.cancel()
+            permissionAutoExpandTask = nil
+            permissionAutoExpandDeadline = nil
             isVisible = true
             // Clear waiting-for-input timestamps only when manually opened (user acknowledged)
             if viewModel.openReason == .click || viewModel.openReason == .hover {
