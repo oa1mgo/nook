@@ -1,5 +1,15 @@
 # Release Notes
 
+## 1.7.0
+
+What's New
+
+  - Press ⌃⌘K with the notch closed to see the active agent's session title or status. Sessions waiting for approval appear first. Press the shortcut again to cycle through sessions. The peek closes after three seconds. When no agent is active, the same shortcut shows the current track and playback progress if music is available.
+  - OpenCode sessions now recognize more end-of-turn events and recover from missed events, so completed turns clear from the active list more reliably.
+  - Answering a permission prompt in the terminal clears it from Nook. Quickly resolved prompts no longer flash the panel open, and questions answered, rejected, or replaced elsewhere can no longer send a stale reply. A new Claude approval request arriving just after a turn ends also stays available.
+
+Nook 1.7.0 (build 6). After installing, restart any running OpenCode instances to load the updated plugin.
+
 ## 1.6.0
 
 What's New

@@ -1,11 +1,10 @@
 # Progress · managed by `progressing` skill
 
-> Last updated: 2026-12-03
+> Last updated: 2026-12-04
 
 > 一条目一行；详情在各自 spec/plan/debug 文件（见 `Detail:`）。手动编辑会破坏格式契约 —— 改完请跑格式闸门。
 
 ## Open
-- [2026-11-27] opencode session-end recovery — 分支 12 commits，207 测试全绿 + 真机 log 验证 turn-end / permission.replied / 静默兜底。Done when: PR 合入 upstream/main。Detail: docs/superpowers/plans/2026-10-23-opencode-session-end-recovery.md
 - [2026-09-30] chat 历史回填决策 — 重启丢历史 + sessionStart 断档根因已确认。Done when: 用户拍板 A 不修（关闭本条）或 B 立项。Detail: docs/debug/2026-09-30-app-restart-chat-history-loss.md
 - [2026-09-22] question Phase 1 e2e + pendingQuestionContext 清理 — 全链路未手测，context 在 phase 离开 .waitingForInput 时未清空。Done when: e2e 通过且 context 清空。Detail: docs/specs/2026-09-02-question-tool-notch-prompt-design.md
 - [2026-09-22] permission/question 决策沉淀进 spec — Y/N/A 已进 09-23 spec；auto-expand 与 QuestionPanel NSEvent monitor 仍只在代码/commit。Done when: 07-10 与 09-02 spec 更新对应章节。Detail: docs/specs/2026-07-10-opencode-permission-handling.md
@@ -13,7 +12,7 @@
 - [2026-09-22] yabai 缺失 UX 提示 — fallback 可用但精度低且无提示。Done when: 设置页说明或失败一次性提示落地
 
 ## Verify
-- [2026-12-03] peek agent live 状态 + 多 Agent 轮换 — commit 89ca921/c140b59/f3f4ff2，构建通过、Resolver 16 单测全绿；opencode 会话标题已采集，live peek 改 3s 自动收回、文案用会话名。Awaiting: 真机手测（单/多 Agent 轮换、标题显示、3s 收回、live 期间切歌/完成不弹、面板打开不残留）。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
+- [2026-12-03] Peek 多 Agent 轮换 — 89ca921/c140b59/f3f4ff2；构建和 16 项 Resolver 测试通过。已采集 OpenCode 会话标题，速览显示会话名，3s 收回。Awaiting: 真机验证单/多 Agent 轮换、标题、3s 收回、切歌/完成不打断、面板打开不残留。Detail: docs/specs/2026-12-01-peek-agent-live-status.md
 - [2026-09-30] session list ⌃R 单一 pending 直达 — 已随 PR #19 上送（95 测试全绿，双 review 通过）。Awaiting: Task 5 手测 6 项
 - [2026-09-24] session list Y/N/A shortcuts — N 已确认可响应。Awaiting: Esc 不关 notch、2+ pending 高亮、通知不抢焦点
 - [2026-09-22] Ctrl+R 打开 question panel — session list + chat view 双路径。Awaiting: 用户手测
