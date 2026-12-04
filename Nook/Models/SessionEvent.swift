@@ -55,6 +55,11 @@ enum SessionEvent: Sendable {
     /// opencode instance pid used to match provisional cleanup.
     case opencodeSessionStarted(sessionId: String, cwd: String, provisional: Bool = false, pid: Int? = nil)
 
+    /// OpenCode reported the session's display title (auto-generated name,
+    /// updated after the first turn). Stored as `conversationInfo.summary` so
+    /// the peek and session list show the real name instead of the directory.
+    case opencodeSessionTitle(sessionId: String, title: String)
+
     /// OpenCode session entered a working state (thinking or running a tool)
     case opencodeProcessingStarted(sessionId: String, cwd: String)
 
@@ -324,6 +329,8 @@ extension SessionEvent: CustomStringConvertible {
             return "codexStopped(session: \(sessionId.prefix(8)))"
         case .opencodeSessionStarted(let sessionId, _, _, _):
             return "opencodeSessionStarted(session: \(sessionId.prefix(8)))"
+        case .opencodeSessionTitle(let sessionId, let title):
+            return "opencodeSessionTitle(session: \(sessionId.prefix(8)), title: \(title.prefix(24)))"
         case .opencodeProcessingStarted(let sessionId, _):
             return "opencodeProcessingStarted(session: \(sessionId.prefix(8)))"
         case .opencodeWaitingForUserInput(let sessionId, _, _, _, _):

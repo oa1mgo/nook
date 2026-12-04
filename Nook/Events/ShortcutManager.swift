@@ -9,12 +9,16 @@ import AppKit
 import Carbon
 import Combine
 
+// Carbon hotkey IDs. File-scope constants (not `Self.` statics) because the
+// InstallEventHandler C callback below cannot capture the dynamic Self type.
+private let peekHotKeyID: UInt32 = 1
+private let notchHotKeyID: UInt32 = 2
+
 @MainActor
 class ShortcutManager {
     static let shared = ShortcutManager()
 
     private var hotKeyRefs: [EventHotKeyRef] = []
-    private var hotKeyIDCounter: UInt32 = 0
     private var localMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
 
@@ -32,10 +36,6 @@ class ShortcutManager {
     }
 
     // MARK: - Global Hotkeys (Carbon)
-
-    private var toggleNotchCombo: KeyCombination? {
-        ShortcutStore.shared.combinations(for: .toggleNotch).first
-    }
 
     private func installCarbonEventHandler() {
         var eventType = EventTypeSpec(
@@ -58,7 +58,14 @@ class ShortcutManager {
                 )
                 if hotKeyID.signature == 0x4E4F4F4B { // "NOOK"
                     Task { @MainActor in
-                        NotificationCenter.default.post(name: .globalToggleNotch, object: nil)
+                        switch hotKeyID.id {
+                        case peekHotKeyID:
+                            NotificationCenter.default.post(name: .togglePeekNotification, object: nil)
+                        case notchHotKeyID:
+                            NotificationCenter.default.post(name: .globalToggleNotch, object: nil)
+                        default:
+                            break
+                        }
                     }
                 }
                 return noErr
@@ -72,21 +79,40 @@ class ShortcutManager {
 
     func registerGlobalHotkey() {
         unregisterAllHotkeys()
-        guard let combo = toggleNotchCombo else { return }
 
-        hotKeyIDCounter += 1
-        let hotKeyID = EventHotKeyID(signature: 0x4E4F4F4B, id: hotKeyIDCounter)
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(combo.keyCode),
-            combo.carbonModifiers,
-            hotKeyID,
-            GetEventDispatcherTarget(),
-            0,
-            &ref
-        )
-        if status == noErr, let ref = ref {
-            hotKeyRefs.append(ref)
+        // Register toggleNotch (⌃⌘L) as a global hotkey via Carbon API.
+        // This works even when the notch window is not key (ignoresMouseEvents=true).
+        if let combo = ShortcutStore.shared.combinations(for: .toggleNotch).first {
+            var hotKeyID = EventHotKeyID(signature: 0x4E4F4F4B, id: notchHotKeyID)
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                UInt32(combo.keyCode),
+                combo.carbonModifiers,
+                hotKeyID,
+                GetEventDispatcherTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref = ref {
+                hotKeyRefs.append(ref)
+            }
+        }
+
+        // Register togglePeek (⌃⌘K) as a global hotkey.
+        if let combo = ShortcutStore.shared.combinations(for: .togglePeek).first {
+            var hotKeyID = EventHotKeyID(signature: 0x4E4F4F4B, id: peekHotKeyID)
+            var ref: EventHotKeyRef?
+            let status = RegisterEventHotKey(
+                UInt32(combo.keyCode),
+                combo.carbonModifiers,
+                hotKeyID,
+                GetEventDispatcherTarget(),
+                0,
+                &ref
+            )
+            if status == noErr, let ref = ref {
+                hotKeyRefs.append(ref)
+            }
         }
     }
 
@@ -193,8 +219,9 @@ class ShortcutManager {
                     }
                 }
 
-                // Skip the first (Carbon-registered) combo for toggleNotch
-                if action == .toggleNotch, combo == combos.first {
+                // Skip the Carbon-registered combos (toggleNotch / togglePeek)
+                // to avoid double-fire; other combos are handled here.
+                if (action == .toggleNotch || action == .togglePeek), combo == combos.first {
                     continue
                 }
                 NotificationCenter.default.post(name: .shortcutAction, object: action)
@@ -243,7 +270,13 @@ class ShortcutManager {
     private func subscribeToStoreChanges() {
         ShortcutStore.shared.$bindings
             .sink { [weak self] _ in
-                self?.registerGlobalHotkey()
+                // `@Published` emits in willSet, so the store still holds the
+                // previous bindings here. Hop to the next main-actor task
+                // before re-registering, otherwise rebinding a shortcut
+                // re-registers the old combo.
+                Task { @MainActor in
+                    self?.registerGlobalHotkey()
+                }
             }
             .store(in: &cancellables)
     }
@@ -256,4 +289,5 @@ extension Notification.Name {
     static let shortcutAction = Notification.Name("com.nook.shortcutAction")
     static let shortcutKeyDown = Notification.Name("com.nook.shortcutKeyDown")
     static let chatScrollAction = Notification.Name("com.nook.chatScrollAction")
+    static let togglePeekNotification = Notification.Name("com.nook.togglePeek")
 }

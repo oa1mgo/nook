@@ -75,6 +75,7 @@ enum ShortcutAction: String, CaseIterable, Codable {
     case replyToQuestion
     case navigateBack
     case openSettings
+    case togglePeek
 
     /// Whether the question panel drives this action's default keys itself
     /// when the notch is on the question page (⌃N/⌃P/↑/↓ move option focus,
@@ -86,7 +87,7 @@ enum ShortcutAction: String, CaseIterable, Codable {
         switch self {
         case .selectPrevious, .selectNext, .enterSession, .replyToQuestion:
             return true
-        case .toggleNotch, .closeNotch, .navigateBack, .openSettings:
+        case .toggleNotch, .closeNotch, .navigateBack, .openSettings, .togglePeek:
             return false
         }
     }
@@ -101,6 +102,7 @@ enum ShortcutAction: String, CaseIterable, Codable {
         case .replyToQuestion: return "Reply to Question"
         case .navigateBack:    return "Go Back"
         case .openSettings:    return "Open Settings"
+        case .togglePeek:      return "Toggle Peek"
         }
     }
 
@@ -114,11 +116,14 @@ enum ShortcutAction: String, CaseIterable, Codable {
         case .replyToQuestion: return "questionmark.bubble.fill"
         case .navigateBack:    return "arrow.uturn.left"
         case .openSettings:    return "gearshape"
+        case .togglePeek:      return "eye"
         }
     }
 
     var defaultCombinations: [KeyCombination] {
         switch self {
+        case .togglePeek:
+            return [KeyCombination(keyCode: 40, flags: ModifierFlagsWrapper(rawValue: NSEvent.ModifierFlags.command.rawValue | NSEvent.ModifierFlags.control.rawValue))] // ⌃⌘K (keyCode 40 = K)
         case .toggleNotch:
             return [KeyCombination(keyCode: 37, flags: ModifierFlagsWrapper(rawValue: NSEvent.ModifierFlags.command.rawValue | NSEvent.ModifierFlags.control.rawValue))] // ⌃⌘L (keyCode 37 = L)
         case .closeNotch:

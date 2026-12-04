@@ -149,6 +149,8 @@ final class SessionRuntime {
         switch event {
         case .sessionStart(let sessionId, let cwd, let provisional, let pid):
             return .opencodeSessionStarted(sessionId: sessionId, cwd: cwd, provisional: provisional, pid: pid)
+        case .sessionTitle(let sessionId, let title):
+            return .opencodeSessionTitle(sessionId: sessionId, title: title)
         case .processingStarted(let sessionId, let cwd):
             return .opencodeProcessingStarted(sessionId: sessionId, cwd: cwd)
         case .waitingForUserInput(let sessionId, let cwd, let toolUseId, let questions, let requestId):

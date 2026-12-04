@@ -34,6 +34,16 @@ struct NotchView: View {
     @StateObject private var performanceMonitor = PerformanceMonitor()
     @ObservedObject private var updateManager = UpdateManager.shared
     @State private var previousPendingIds: Set<String> = []
+    // Session (`stableId`) pinned by the persistent live agent peek. Rotation
+    // via ⌃⌘K advances from here; nil means the peek is not live.
+    @State private var livePeekCursor: String?
+    // Pending auto-expand for a permission prompt. Automated runners can
+    // reply within a few milliseconds, so we wait briefly and re-validate
+    // instead of flashing the notch open for an already-resolved request.
+    @State private var permissionAutoExpandTask: Task<Void, Never>?
+    // Latest moment a pending request is allowed to trigger an auto-expand.
+    // Reused across requests so every request gets its own grace window.
+    @State private var permissionAutoExpandDeadline: Date?
     @State private var previousWaitingForInputIds: Set<String> = []
     @State private var previousCompletionNotificationMarkers: [String: Date] = [:]
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
@@ -62,6 +72,12 @@ struct NotchView: View {
     /// Whether any tracked session is currently processing or compacting
     private var isAnyProcessing: Bool {
         sessionMonitor.instances.contains { $0.phase == .processing || $0.phase == .compacting }
+    }
+
+    /// Whether the peek currently on screen is the persistent live agent peek.
+    private var isLiveAgentPeek: Bool {
+        let peek = activityCoordinator.peekNotification
+        return peek.show && peek.type == .agentStatus && livePeekCursor != nil
     }
 
     private var activeProcessingActivityType: NotchActivityType? {
@@ -258,15 +274,17 @@ struct NotchView: View {
             syncInstancesPageLayoutState()
             handleProcessingChange()
             handleWaitingForInputChange(instances)
+            refreshLiveAgentPeek(instances)
         }
         .onChange(of: sessionMonitor.completionNotification) { _, notification in
             guard let notification else { return }
             handleCompletionNotification(notification)
         }
-        .onChange(of: musicManager.playbackState) { _, _ in
+        .onChange(of: musicManager.playbackState) { oldState, newState in
             syncInstancesPageLayoutState()
             handleProcessingChange()
             syncMusicAudioAnalysis()
+            handleTrackChange(from: oldState, to: newState)
         }
         .onChange(of: musicEdgeGlowEnabled) { _, _ in
             syncMusicAudioAnalysis()
@@ -283,6 +301,18 @@ struct NotchView: View {
         }
         .onChange(of: expansionWidth) { _, newValue in
             viewModel.closedNotchExpansionWidth = newValue
+        }
+        .onChange(of: activityCoordinator.peekNotification) { _, _ in
+            handlePeekNotificationChange()
+        }
+        // Subscription lifecycle follows the view: an addObserver in
+        // onAppear leaks a token per window rebuild, so one shortcut press
+        // would toggle the peek multiple times.
+        .onReceive(
+            NotificationCenter.default.publisher(for: .togglePeekNotification)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            handleTogglePeek()
         }
     }
 
@@ -718,6 +748,14 @@ struct NotchView: View {
             headerRow
                 .frame(height: max(24, closedNotchSize.height))
 
+            // Peek notification — part of the notch's black body (like
+            // boringNotch): the shape grows downward instead of showing a
+            // detached capsule. Closed state only.
+            if activityCoordinator.peekNotification.show && viewModel.status == .closed {
+                peekNotificationView
+                    .transition(.opacity)
+            }
+
             // Main content only when opened
             if viewModel.status == .opened {
                 contentView
@@ -1091,7 +1129,7 @@ struct NotchView: View {
             // Don't hide on non-notched devices - users need a visible target
             if viewModel.status == .closed && viewModel.hasPhysicalNotch && !vibeGlowVisible {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if !vibeGlowVisible && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && viewModel.status == .closed {
+                    if !vibeGlowVisible && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !activityCoordinator.peekNotification.show && viewModel.status == .closed {
                         isVisible = false
                     }
                 }
@@ -1106,6 +1144,15 @@ struct NotchView: View {
     private func handleStatusChange(from oldStatus: NotchStatus, to newStatus: NotchStatus) {
         switch newStatus {
         case .opened, .popping:
+            // Peek content is only rendered while closed. Drop it (and the
+            // live cursor) so reopening the panel doesn't revive a stale one.
+            livePeekCursor = nil
+            activityCoordinator.hidePeek()
+            // A pending grace-window expansion must not reopen the panel
+            // after the user already opened and dismissed it.
+            permissionAutoExpandTask?.cancel()
+            permissionAutoExpandTask = nil
+            permissionAutoExpandDeadline = nil
             isVisible = true
             // Clear waiting-for-input timestamps only when manually opened (user acknowledged)
             if viewModel.openReason == .click || viewModel.openReason == .hover {
@@ -1115,7 +1162,7 @@ struct NotchView: View {
             // Don't hide on non-notched devices - users need a visible target
             guard viewModel.hasPhysicalNotch else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                if viewModel.status == .closed && !vibeGlowVisible && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !showMusicActivity && !activityCoordinator.expandingActivity.show {
+                if viewModel.status == .closed && !vibeGlowVisible && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !showMusicActivity && !activityCoordinator.expandingActivity.show && !activityCoordinator.peekNotification.show {
                     isVisible = false
                 }
             }
@@ -1131,7 +1178,8 @@ struct NotchView: View {
                     !hasPendingPermission &&
                     !hasWaitingForInput &&
                     !showMusicActivity &&
-                    !activityCoordinator.expandingActivity.show {
+                    !activityCoordinator.expandingActivity.show &&
+                    !activityCoordinator.peekNotification.show {
             isVisible = false
         }
     }
@@ -1150,21 +1198,53 @@ struct NotchView: View {
             // click/keystroke — so we always steal focus here, even if
             // a terminal is visible on the current space. Questions are
             // excluded (handleWaitingForInputChange owns that path).
-            let newPermissionSession = sessions
-                .filter { $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval }
-                .filter { newPendingIds.contains($0.stableId) }
-                .max(by: { $0.lastActivity < $1.lastActivity })
-            if let permissionSession = newPermissionSession,
-               !isCurrentlyViewingWaitingChat,
-               !isAlreadyShowingPermissionChat(for: permissionSession) {
-                viewModel.notchOpen(reason: .notification)
-                viewModel.pushTo(.chat(permissionSession))
-            } else if newPermissionSession != nil {
-                viewModel.notchOpen(reason: .notification)
-            }
+            //
+            // Automated runners (e.g. agent-ex) reply `once` within a few
+            // milliseconds, so expanding on the raw event would flash the
+            // notch for a request that is already gone. Schedule a short
+            // grace period and re-validate against live session state.
+            schedulePermissionAutoExpand()
         }
 
         previousPendingIds = currentIds
+    }
+
+    /// Deferred permission auto-expand. Requests answered inside the grace
+    /// period (automated permission runners reply in 3-5ms) never steal
+    /// focus; requests still pending after it open the notch as before.
+    /// Live state is re-read when the timer fires, so a newer request
+    /// cancelling the timer cannot strand an earlier session that is still
+    /// waiting for approval.
+    private func schedulePermissionAutoExpand() {
+        // Every request gets at least its own 250ms grace window: later
+        // requests push the deadline out, earlier ones never pull it in.
+        // Otherwise a request arriving right as a resolved request's timer
+        // fires would open with almost no grace and flash the notch.
+        let desired = Date().addingTimeInterval(0.25)
+        let deadline = max(permissionAutoExpandDeadline ?? desired, desired)
+        permissionAutoExpandDeadline = deadline
+        permissionAutoExpandTask?.cancel()
+        permissionAutoExpandTask = Task { @MainActor in
+            let delay = deadline.timeIntervalSinceNow
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            // A superseded task must not expand after a newer one took over.
+            guard !Task.isCancelled else { return }
+            permissionAutoExpandDeadline = nil
+            guard viewModel.status == .closed else { return }
+            let pending = sessionMonitor.instances.filter {
+                $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval
+            }
+            guard let liveSession = pending.max(by: { $0.lastActivity < $1.lastActivity }) else { return }
+
+            if !isCurrentlyViewingWaitingChat && !isAlreadyShowingPermissionChat(for: liveSession) {
+                viewModel.notchOpen(reason: .notification)
+                viewModel.pushTo(.chat(liveSession))
+            } else {
+                viewModel.notchOpen(reason: .notification)
+            }
+        }
     }
 
     /// Idempotency guard for permission auto-expand: if the notch is
@@ -1251,6 +1331,13 @@ struct NotchView: View {
                 // Trigger a UI update to re-evaluate hasWaitingForInput
                 handleProcessingChange()
             }
+
+            // Show a peek when the completion would be hidden by the music card
+            if let completed = newlyCompletedSessions
+                .filter({ !$0.phase.isWaitingForApproval && !$0.phase.isWaitingForTerminalApproval })
+                .max(by: { $0.lastActivity < $1.lastActivity }) {
+                showAgentCompletionPeek(for: completed.provider, session: completed)
+            }
         }
 
         previousWaitingForInputIds = currentIds
@@ -1264,6 +1351,12 @@ struct NotchView: View {
         DebugLog.shared.write("[notch-notification] completionReceived \(debugContext)")
         playNotificationSoundIfNeeded(forPids: [notification.pid], debugContext: debugContext)
         triggerNotificationBounce()
+        // Permission prompts reuse the completion stream; they must not be
+        // rendered as finished work with a green checkmark.
+        let session = sessionMonitor.instances.first { $0.sessionId == notification.sessionId }
+        guard session?.phase.isWaitingForApproval != true,
+              session?.phase.isWaitingForTerminalApproval != true else { return }
+        showAgentCompletionPeek(for: notification.provider, session: session)
     }
 
     private func playNotificationSoundIfNeeded(forPids pids: [Int?], debugContext: String) {
@@ -1306,6 +1399,379 @@ struct NotchView: View {
         }
 
         return false
+    }
+
+    // MARK: - Peek Notification
+
+    @ViewBuilder
+    private var peekNotificationView: some View {
+        let peek = activityCoordinator.peekNotification
+
+        Group {
+            if peek.type == .musicStatus {
+                if showCompactMusicActivity {
+                    // Music card already occupies the notch — show the
+                    // progress instead of repeating title/artist.
+                    musicProgressPeek
+                } else {
+                    // Music is hidden behind an agent — keep the compact music
+                    // card's identity (artwork + spectrum) but lay title and
+                    // artist on one line so two lines don't get cramped in 26pt.
+                    peekMusicRow
+                }
+            } else {
+                peekStatusRow(peek)
+            }
+        }
+        .frame(width: closedContentWidth, height: 26)
+        .allowsHitTesting(false)
+    }
+
+    private func peekStatusRow(_ peek: PeekNotification) -> some View {
+        let additionalAgentCount = activeAgentCountBeyondPrimary(for: peek)
+        return HStack(spacing: 6) {
+            if let provider = peek.provider {
+                AgentIcon(provider: provider, size: 12, color: .white)
+                if additionalAgentCount > 0 {
+                    Text("+\(additionalAgentCount)")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.white.opacity(0.45))
+                        .fixedSize()
+                }
+            } else {
+                Image(systemName: peek.icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(peekColor)
+            }
+
+            Text(peek.message)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.65))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            // Completion peek: agent icon on the left, finished marker on the
+            // right (same green as the closed-state ready indicator).
+            if peek.provider != nil, peek.icon == "checkmark.circle.fill" {
+                Spacer(minLength: 4)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(TerminalColors.green)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// `+N` badge count for the live agent peek: how many other agents are
+    /// active besides the one being described. Completion peeks (no live
+    /// cursor) never show it.
+    private func activeAgentCountBeyondPrimary(for peek: PeekNotification) -> Int {
+        guard livePeekCursor != nil, peek.provider != nil else { return 0 }
+        return max(0, PeekStatusResolver.activeSessions(in: sessionMonitor.instances).count - 1)
+    }
+
+    /// Single-line variant of the compact music card for the peek row.
+    /// Title truncates first, artist keeps its width when possible.
+    private var peekMusicRow: some View {
+        let state = musicManager.playbackState
+        let title = nonEmptyText(state.title)
+        let artist = nonEmptyText(state.artist)
+        let primary = title ?? artist ?? "Now Playing"
+        let secondary = (artist != nil && artist != primary) ? artist : nil
+
+        return HStack(spacing: 7) {
+            Group {
+                if let image = musicManager.albumArt {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+            .frame(width: 18, height: 18)
+            .background(Color.white.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            HStack(spacing: 5) {
+                Text(primary)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let secondary {
+                    Text(secondary)
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                }
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 0)
+
+            CompactAudioSpectrumView(
+                isPlaying: state.isPlaying,
+                gradientColors: musicManager.artworkGradient,
+                realSpectrumLevels: musicAudioReactiveGlowEnabled && musicAudioAnalyzer.isRunning
+                    ? musicAudioAnalyzer.realSpectrumLevels
+                    : nil
+            )
+            .frame(width: 16, height: 12)
+        }
+        .padding(.horizontal, 7)
+    }
+
+    private func nonEmptyText(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var musicProgressPeek: some View {
+        // The adapter only pushes `currentTime` when metadata changes, so the
+        // raw value freezes between events. Project it from `lastUpdated` and
+        // tick once per second to keep the bar moving while visible.
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let elapsed = projectedElapsedTime(at: context.date)
+            let duration = max(0, musicManager.playbackState.duration)
+            let fraction = duration > 0 ? min(max(elapsed / duration, 0), 1) : 0
+
+            HStack(spacing: 8) {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.15))
+
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: waveformColors,
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(2, geometry.size.width * fraction))
+                    }
+                }
+                .frame(height: 3)
+
+                Text("\(formattedTime(elapsed)) / \(formattedTime(duration))")
+                    .font(.system(size: 9, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.45))
+                    .fixedSize()
+            }
+            // 7pt matches the compact music card's horizontal padding so the
+            // bar starts at the artwork's left edge.
+            .padding(.horizontal, 7)
+        }
+    }
+
+    /// Colors used by the compact music card's spectrum, so the progress fill
+    /// matches the live waveform.
+    private var waveformColors: [Color] {
+        let colors = musicManager.artworkGradient
+        return colors.isEmpty ? [.white] : colors.map { Color(nsColor: $0) }
+    }
+
+    private func projectedElapsedTime(at date: Date) -> TimeInterval {
+        let state = musicManager.playbackState
+        guard state.duration > 0 else { return max(0, state.currentTime) }
+        guard state.isPlaying else {
+            return min(max(0, state.currentTime), state.duration)
+        }
+
+        let rate = state.playbackRate > 0 ? state.playbackRate : 1
+        let delta = max(0, date.timeIntervalSince(state.lastUpdated))
+        return min(state.duration, state.currentTime + delta * rate)
+    }
+
+    private func formattedTime(_ time: TimeInterval) -> String {
+        guard time.isFinite, time > 0 else { return "0:00" }
+        let total = Int(time.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private var peekColor: Color {
+        switch activityCoordinator.peekNotification.type {
+        case .agentStatus:
+            return TerminalColors.green
+        case .musicStatus:
+            return Color(red: 0.8, green: 0.6, blue: 1.0)
+        }
+    }
+
+    private func handlePeekNotificationChange() {
+        if activityCoordinator.peekNotification.show {
+            // Keep the notch window visible while the peek is on screen.
+            isVisible = true
+        } else {
+            // Peek disappeared (manual dismiss or 3s auto-hide) — drop the
+            // live cursor so the next ⌃⌘K starts from the top again.
+            livePeekCursor = nil
+            // Let the normal visibility rules decide whether the notch
+            // should stay on screen.
+            handleProcessingChange()
+        }
+    }
+
+    private func handleTogglePeek() {
+        // Live peek is showing → rotate to the next active agent; past the
+        // tail closes the peek (and clears the cursor).
+        if isLiveAgentPeek {
+            guard let target = PeekStatusResolver.next(
+                in: sessionMonitor.instances,
+                cursor: livePeekCursor
+            ) else {
+                hideLiveAgentPeek()
+                return
+            }
+            showLiveAgentPeek(for: target.session)
+            return
+        }
+
+        // Any temporary peek (music / completion / fallback) → dismiss.
+        if activityCoordinator.peekNotification.show {
+            activityCoordinator.hidePeek()
+            return
+        }
+
+        // Active agents take priority over music when opening the peek.
+        if let target = PeekStatusResolver.current(in: sessionMonitor.instances, cursor: nil) {
+            showLiveAgentPeek(for: target.session)
+            return
+        }
+
+        // Surface whichever side is currently hidden: the music track is
+        // covered while an agent works, otherwise show agent status.
+        if musicManager.isVisible {
+            showMusicPeek()
+        } else {
+            showAgentStatusPeek()
+        }
+    }
+
+    private func showLiveAgentPeek(for session: SessionState) {
+        guard viewModel.status == .closed else { return }
+        livePeekCursor = session.stableId
+        activityCoordinator.showPeek(
+            type: .agentStatus,
+            message: PeekStatusResolver.liveLabel(session),
+            icon: "cpu",
+            duration: 3.0,
+            persistent: false,
+            provider: session.provider
+        )
+    }
+
+    private func hideLiveAgentPeek() {
+        livePeekCursor = nil
+        activityCoordinator.hidePeek()
+    }
+
+    /// Keep the persistent live peek in sync while sessions change. Only
+    /// writes when the rendered text/provider actually changed so frequent
+    /// `lastActivity` publications don't trigger a text transition.
+    private func refreshLiveAgentPeek(_ instances: [SessionState]) {
+        guard isLiveAgentPeek else { return }
+        guard let target = PeekStatusResolver.current(in: instances, cursor: livePeekCursor) else {
+            hideLiveAgentPeek()
+            return
+        }
+        if livePeekCursor != target.session.stableId {
+            livePeekCursor = target.session.stableId
+        }
+        let message = PeekStatusResolver.liveLabel(target.session)
+        let provider = target.session.provider
+        let peek = activityCoordinator.peekNotification
+        guard peek.message != message || peek.provider != provider else { return }
+        activityCoordinator.updateLiveAgentPeek(message: message, provider: provider)
+    }
+
+    private func showMusicPeek() {
+        guard viewModel.status == .closed else { return }
+        guard musicManager.isVisible else { return }
+
+        let title = musicManager.playbackState.title
+        let artist = musicManager.playbackState.artist
+        let message: String
+        if !title.isEmpty && !artist.isEmpty {
+            message = "\(title) - \(artist)"
+        } else if !title.isEmpty {
+            message = title
+        } else if !artist.isEmpty {
+            message = artist
+        } else {
+            message = "Music"
+        }
+
+        activityCoordinator.showMusicStatusPeek(message: message, duration: 3.0)
+    }
+
+    private func showAgentStatusPeek() {
+        guard viewModel.status == .closed else { return }
+        let processing = isAnyProcessing
+        let provider = activeProcessingProviders.first
+        let message = processing ? "Agent running" : "Agent ready"
+        let icon = processing ? "cpu" : "checkmark.circle.fill"
+        activityCoordinator.showPeek(
+            type: .agentStatus,
+            message: message,
+            icon: icon,
+            duration: 2.0,
+            provider: provider
+        )
+    }
+
+    /// Show a small peek when a session finishes while its completion would
+    /// otherwise be covered by the music card. The peek identifies the session
+    /// (summary / project) rather than repeating the provider name — the
+    /// leading AgentIcon already says which agent finished.
+    private func showAgentCompletionPeek(for provider: SessionProvider, session: SessionState?) {
+        // Peek state survives panel use (the view hides it while open), so a
+        // completion created mid-panel would pop up after closing.
+        guard viewModel.status == .closed else { return }
+        guard !isLiveAgentPeek else { return }
+        guard showMusicActivity else { return }
+        activityCoordinator.showPeek(
+            type: .agentStatus,
+            message: completionLabel(for: session),
+            icon: "checkmark.circle.fill",
+            duration: 3.0,
+            provider: provider
+        )
+    }
+
+    private func completionLabel(for session: SessionState?) -> String {
+        if let summary = session?.conversationInfo.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty {
+            return summary
+        }
+        if let project = session?.projectName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !project.isEmpty {
+            return project
+        }
+        return "Finished"
+    }
+
+    /// Auto-peek the new track when the music card is hidden (e.g. an agent
+    /// is working and the card yields to the activity indicator).
+    private func handleTrackChange(from oldState: PlaybackState, to newState: PlaybackState) {
+        guard !isLiveAgentPeek else { return }
+        guard newState.isPlaying, newState.hasDisplayableContent else { return }
+        guard isAnyProcessing, !showMusicActivity else { return }
+
+        let newKey = "\(newState.title)|\(newState.artist)"
+        let oldKey = "\(oldState.title)|\(oldState.artist)"
+        guard newKey != oldKey else { return }
+
+        showMusicPeek()
     }
 }
 

@@ -207,11 +207,21 @@ actor SessionStore {
         self.pendingChatItemClock = pendingChatItemClock
     }
 
+    /// Debug-log description that keeps ids but redacts conversation content.
+    /// opencode titles are user-visible session names and must not be written
+    /// to the debug file verbatim.
+    private static func logSafeDescription(_ event: SessionEvent) -> String {
+        if case .opencodeSessionTitle(let sessionId, let title) = event {
+            return "opencodeSessionTitle(sessionId: \(sessionId.prefix(12)), titleChars: \(title.count))"
+        }
+        return String(describing: event)
+    }
+
     // MARK: - Event Processing
 
     /// Process any session event - the ONLY way to mutate state
     func process(_ event: SessionEvent) async {
-        Self.logger.debug("Processing: \(String(describing: event), privacy: .public)")
+        Self.logger.debug("Processing: \(Self.logSafeDescription(event), privacy: .public)")
 
         switch event {
         case .hookReceived(let hookEvent):
@@ -267,6 +277,9 @@ actor SessionStore {
 
         case .opencodeSessionStarted(let sessionId, let cwd, let provisional, let pid):
             processOpencodeSessionStart(sessionId: sessionId, cwd: cwd, provisional: provisional, pid: pid)
+
+        case .opencodeSessionTitle(let sessionId, let title):
+            processOpencodeSessionTitle(sessionId: sessionId, title: title)
 
         case .opencodeProcessingStarted(let sessionId, let cwd):
             processOpencodeProcessingStarted(sessionId: sessionId, cwd: cwd)
@@ -1062,6 +1075,28 @@ actor SessionStore {
             scheduleOpencodeServerPortProbe()
         }
 
+        publishState()
+    }
+
+    /// OpenCode's `info.title` is the session's display name (generated after
+    /// the first turn). Store it as the conversation summary so the session
+    /// list / peek show the real name instead of the cwd directory name.
+    private func processOpencodeSessionTitle(sessionId: String, title: String) {
+        guard shouldProcessProviderSession(sessionId: sessionId, provider: .opencode, eventName: "sessionTitle") else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var session = sessions[sessionId],
+              session.conversationInfo.summary != trimmed else { return }
+        let existing = session.conversationInfo
+        session.conversationInfo = ConversationInfo(
+            summary: trimmed,
+            lastMessage: existing.lastMessage,
+            lastMessageRole: existing.lastMessageRole,
+            lastToolName: existing.lastToolName,
+            firstUserMessage: existing.firstUserMessage,
+            lastUserMessageDate: existing.lastUserMessageDate,
+            usage: existing.usage
+        )
+        sessions[sessionId] = session
         publishState()
     }
 

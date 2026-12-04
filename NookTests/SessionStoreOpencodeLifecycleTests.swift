@@ -33,6 +33,22 @@ final class SessionStoreOpencodeLifecycleTests: XCTestCase {
         XCTAssertEqual(recorder.snapshot().count, 1)
     }
 
+    /// opencode 的会话标题（info.title）必须落到 conversationInfo.summary，
+    /// 否则 peek / 会话列表只能退化显示 cwd 目录名。空白标题被忽略。
+    func testSessionTitleUpdatesConversationSummary() async {
+        let store = SessionStore.shared
+        await store.resetForTesting()
+        await startProcessingSession(store, id: "titled")
+
+        await store.process(.opencodeSessionTitle(sessionId: "titled", title: "Fix peek status"))
+        let titled = await store.session(for: "titled")
+        XCTAssertEqual(titled?.conversationInfo.summary, "Fix peek status")
+
+        await store.process(.opencodeSessionTitle(sessionId: "titled", title: "   "))
+        let unchanged = await store.session(for: "titled")
+        XCTAssertEqual(unchanged?.conversationInfo.summary, "Fix peek status")
+    }
+
     /// `opencode run --auto` 会在毫秒级返回 `permission.replied`：此时用户
     /// 根本没机会看到审批条，提示音必须被取消，只保留真正完成时的通知。
     func testPermissionRepliedCancelsPromptNotification() async throws {

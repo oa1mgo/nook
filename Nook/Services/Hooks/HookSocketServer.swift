@@ -473,7 +473,7 @@ class HookSocketServer {
         case .opencodeChatItems(let batch):
             close(clientSocket)
             for event in batch.passthroughEvents {
-                socketLog("Received OpenCode passthrough: \(String(describing: event))")
+                socketLog("Received OpenCode passthrough: \(event.socketLogDescription)")
             }
             opencodeBatchHandler?(batch)
 
@@ -721,6 +721,17 @@ class HookSocketServer {
         if !writeSuccess {
             permissionFailureHandler?(sessionId, pending.toolUseId)
         }
+    }
+}
+
+private extension OpencodeSessionEvent {
+    /// Socket diagnostics: keep the case name and ids, but never the
+    /// conversation-derived title — this log is persisted to the debug file.
+    var socketLogDescription: String {
+        if case .sessionTitle(let sessionId, let title) = self {
+            return "sessionTitle session=\(sessionId.prefix(12)) titleChars=\(title.count)"
+        }
+        return String(describing: self)
     }
 }
 
