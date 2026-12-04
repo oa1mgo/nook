@@ -41,6 +41,9 @@ struct NotchView: View {
     // reply within a few milliseconds, so we wait briefly and re-validate
     // instead of flashing the notch open for an already-resolved request.
     @State private var permissionAutoExpandTask: Task<Void, Never>?
+    // Latest moment a pending request is allowed to trigger an auto-expand.
+    // Reused across requests so every request gets its own grace window.
+    @State private var permissionAutoExpandDeadline: Date?
     @State private var previousWaitingForInputIds: Set<String> = []
     @State private var previousCompletionNotificationMarkers: [String: Date] = [:]
     @State private var waitingForInputTimestamps: [String: Date] = [:]  // sessionId -> when it entered waitingForInput
@@ -1208,14 +1211,23 @@ struct NotchView: View {
     /// cancelling the timer cannot strand an earlier session that is still
     /// waiting for approval.
     private func schedulePermissionAutoExpand() {
-        // Keep an already scheduled deadline: the timer re-reads the full
-        // pending set when it fires, so a newer request must not push an
-        // earlier session's deadline back.
-        guard permissionAutoExpandTask == nil else { return }
+        // Every request gets at least its own 250ms grace window: later
+        // requests push the deadline out, earlier ones never pull it in.
+        // Otherwise a request arriving right as a resolved request's timer
+        // fires would open with almost no grace and flash the notch.
+        let desired = Date().addingTimeInterval(0.25)
+        let deadline = max(permissionAutoExpandDeadline ?? desired, desired)
+        permissionAutoExpandDeadline = deadline
+        permissionAutoExpandTask?.cancel()
         permissionAutoExpandTask = Task { @MainActor in
-            defer { permissionAutoExpandTask = nil }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, viewModel.status == .closed else { return }
+            let delay = deadline.timeIntervalSinceNow
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            // A superseded task must not expand after a newer one took over.
+            guard !Task.isCancelled else { return }
+            permissionAutoExpandDeadline = nil
+            guard viewModel.status == .closed else { return }
             let pending = sessionMonitor.instances.filter {
                 $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval
             }

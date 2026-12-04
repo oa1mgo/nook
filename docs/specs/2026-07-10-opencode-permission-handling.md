@@ -655,4 +655,4 @@ permission 主链路在初版基础上发现三个回归：
 - 到点后重新读取活跃会话，取仍处于 `isWaitingForApproval` / `isWaitingForTerminalApproval` 的最新一个（按 `lastActivity`）→ 按原逻辑 `notchOpen + pushTo(.chat)`
 - 全部已解决 → 放弃（不展开、不抢焦点）
 
-人类审批不可能在 250ms 内完成，因此正常流程只多 250ms 延迟（无感）。已排队的计时不会被新请求重启（`guard permissionAutoExpandTask == nil`），到点后按当时的 pending 集合统一重选，因此更早的待审批会话不会被后来的请求无限推迟。
+人类审批不可能在 250ms 内完成，因此正常流程只多 250ms 延迟（无感）。每个请求都有各自的 250ms 宽限：多次请求取最晚的 deadline（`permissionAutoExpandDeadline`），不会被前一个已解决请求的旧 deadline 提前打开；被取代的旧 Task 会因取消而不再展开。
