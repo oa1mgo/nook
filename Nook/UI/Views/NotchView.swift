@@ -260,14 +260,6 @@ struct NotchView: View {
             if !viewModel.hasPhysicalNotch {
                 isVisible = true
             }
-            // Listen for toggle peek notification
-            NotificationCenter.default.addObserver(
-                forName: .togglePeekNotification,
-                object: nil,
-                queue: .main
-            ) { _ in
-                self.handleTogglePeek()
-            }
         }
         .onChange(of: viewModel.status) { oldStatus, newStatus in
             handleStatusChange(from: oldStatus, to: newStatus)
@@ -309,6 +301,15 @@ struct NotchView: View {
         }
         .onChange(of: activityCoordinator.peekNotification) { _, _ in
             handlePeekNotificationChange()
+        }
+        // Subscription lifecycle follows the view: an addObserver in
+        // onAppear leaks a token per window rebuild, so one shortcut press
+        // would toggle the peek multiple times.
+        .onReceive(
+            NotificationCenter.default.publisher(for: .togglePeekNotification)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            handleTogglePeek()
         }
     }
 
@@ -1207,8 +1208,12 @@ struct NotchView: View {
     /// cancelling the timer cannot strand an earlier session that is still
     /// waiting for approval.
     private func schedulePermissionAutoExpand() {
-        permissionAutoExpandTask?.cancel()
+        // Keep an already scheduled deadline: the timer re-reads the full
+        // pending set when it fires, so a newer request must not push an
+        // earlier session's deadline back.
+        guard permissionAutoExpandTask == nil else { return }
         permissionAutoExpandTask = Task { @MainActor in
+            defer { permissionAutoExpandTask = nil }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, viewModel.status == .closed else { return }
             let pending = sessionMonitor.instances.filter {
@@ -1311,7 +1316,9 @@ struct NotchView: View {
             }
 
             // Show a peek when the completion would be hidden by the music card
-            if let completed = newlyCompletedSessions.max(by: { $0.lastActivity < $1.lastActivity }) {
+            if let completed = newlyCompletedSessions
+                .filter({ !$0.phase.isWaitingForApproval && !$0.phase.isWaitingForTerminalApproval })
+                .max(by: { $0.lastActivity < $1.lastActivity }) {
                 showAgentCompletionPeek(for: completed.provider, session: completed)
             }
         }
@@ -1327,10 +1334,12 @@ struct NotchView: View {
         DebugLog.shared.write("[notch-notification] completionReceived \(debugContext)")
         playNotificationSoundIfNeeded(forPids: [notification.pid], debugContext: debugContext)
         triggerNotificationBounce()
-        showAgentCompletionPeek(
-            for: notification.provider,
-            session: sessionMonitor.instances.first { $0.sessionId == notification.sessionId }
-        )
+        // Permission prompts reuse the completion stream; they must not be
+        // rendered as finished work with a green checkmark.
+        let session = sessionMonitor.instances.first { $0.sessionId == notification.sessionId }
+        guard session?.phase.isWaitingForApproval != true,
+              session?.phase.isWaitingForTerminalApproval != true else { return }
+        showAgentCompletionPeek(for: notification.provider, session: session)
     }
 
     private func playNotificationSoundIfNeeded(forPids pids: [Int?], debugContext: String) {
@@ -1632,6 +1641,7 @@ struct NotchView: View {
     }
 
     private func showLiveAgentPeek(for session: SessionState) {
+        guard viewModel.status == .closed else { return }
         livePeekCursor = session.stableId
         activityCoordinator.showPeek(
             type: .agentStatus,
@@ -1668,6 +1678,7 @@ struct NotchView: View {
     }
 
     private func showMusicPeek() {
+        guard viewModel.status == .closed else { return }
         guard musicManager.isVisible else { return }
 
         let title = musicManager.playbackState.title
@@ -1687,6 +1698,7 @@ struct NotchView: View {
     }
 
     private func showAgentStatusPeek() {
+        guard viewModel.status == .closed else { return }
         let processing = isAnyProcessing
         let provider = activeProcessingProviders.first
         let message = processing ? "Agent running" : "Agent ready"
@@ -1705,6 +1717,9 @@ struct NotchView: View {
     /// (summary / project) rather than repeating the provider name — the
     /// leading AgentIcon already says which agent finished.
     private func showAgentCompletionPeek(for provider: SessionProvider, session: SessionState?) {
+        // Peek state survives panel use (the view hides it while open), so a
+        // completion created mid-panel would pop up after closing.
+        guard viewModel.status == .closed else { return }
         guard !isLiveAgentPeek else { return }
         guard showMusicActivity else { return }
         activityCoordinator.showPeek(

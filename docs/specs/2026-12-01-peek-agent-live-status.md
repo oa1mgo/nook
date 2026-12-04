@@ -184,7 +184,7 @@ private var isLiveAgentPeek: Bool {
 ```swift
 /// 用于 live agent peek：就地更新文案与 provider，不重放出现动画。
 /// 注意：写入 peekNotification 会触发 didSet → schedulePeekHide()，
-/// 每次文案真正变化会把 3s 自动收回重新起算。
+/// 内部用标志跳过，保持原有 3s 截止时间不被刷新延后。
 func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 ```
 
@@ -261,3 +261,12 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 | `Nook/Core/NotchActivityCoordinator.swift` | 新增 `updateLiveAgentPeek(message:provider:)`；`PeekNotification` **不改字段** |
 | `Nook/UI/Views/NotchView.swift` | agent 行 `+N` 渲染；`isLiveAgentPeek` 判定与临时 peek 抑制；扩展 265 的 `onChange(instances)`；⌃⌘K 轮换与 cursor；打开面板时清理 |
 | `NookTests/PeekStatusResolverTests.swift` | 新增单测 |
+
+## 8. 隐私权衡（刻意保留）
+
+关闭态 peek 会在用户未主动唤出时展示会话标识（完成 peek）或 `summary → firstUserMessage → projectName`（live peek），屏幕共享/录屏场景下可能暴露会话内容。这是「peek 显示会话名」的直接代价，取舍：
+
+- 仅 1 行文本，live / 完成 peek 均 3s 收回，暴露窗口有限
+- `describe` 只输出动词粒度，不拼接工具参数、文件路径
+- 日志已脱敏：opencode `sessionTitle` 只记录会话 id 与标题长度（`HookSocketServer` / `SessionStore` 两处）
+- 若需要更严格策略（如「peek 只显示 provider」），应作为独立设置项，不在本 spec 范围内
