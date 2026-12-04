@@ -270,7 +270,13 @@ class ShortcutManager {
     private func subscribeToStoreChanges() {
         ShortcutStore.shared.$bindings
             .sink { [weak self] _ in
-                self?.registerGlobalHotkey()
+                // `@Published` emits in willSet, so the store still holds the
+                // previous bindings here. Hop to the next main-actor task
+                // before re-registering, otherwise rebinding a shortcut
+                // re-registers the old combo.
+                Task { @MainActor in
+                    self?.registerGlobalHotkey()
+                }
             }
             .store(in: &cancellables)
     }

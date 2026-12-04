@@ -44,12 +44,13 @@
 `NotchActivityCoordinator.swift`：
 
 ```swift
-/// 仅用于 persistent live peek：就地更新文案与 provider，不重放出现动画。
+/// 仅用于 live peek：就地更新文案与 provider，不重放出现动画，
+/// 也不重置自动收回计时（保留原始 3s 截止时间）。
 func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 ```
 
-- 只改 `message` / `provider`，保留 `show / type / icon("cpu") / persistent / duration`
-- 写入会触发 `didSet → schedulePeekHide()`；persistent 时 early-return（现 209 行），无副作用
+- 只改 `message` / `provider`，保留 `show / type / icon("cpu") / duration`
+- 写入时用内部标志跳过 `didSet → schedulePeekHide()`，避免文案刷新把收回时间往后推
 - 不新增 `PeekNotification` 字段
 
 ### Step 3 — NotchView 接线
@@ -61,7 +62,7 @@ func updateLiveAgentPeek(message: String, provider: SessionProvider?)
 ```swift
 private var isLiveAgentPeek: Bool {
     let peek = activityCoordinator.peekNotification
-    return peek.show && peek.persistent && peek.type == .agentStatus
+    return peek.show && peek.type == .agentStatus && livePeekCursor != nil
 }
 ```
 
@@ -79,7 +80,7 @@ private var isLiveAgentPeek: Bool {
 
 3.5 ⌃⌘K（`handleTogglePeek`）：
 
-1. `isLiveAgentPeek` → `next(in:cursor:)`；有值 → show（`persistent: true, icon: "cpu"`）+ 写 cursor；nil → `hidePeek()` + cursor = nil
+1. `isLiveAgentPeek` → `next(in:cursor:)`；有值 → show（`duration: 3.0, persistent: false, icon: "cpu"`）+ 写 cursor；nil → `hidePeek()` + cursor = nil
 2. 其他 peek 显示中 → `hidePeek()`
 3. 未显示 → `current(in:cursor: nil)`；有值 → show + 写 cursor；否则走现有音乐 / fallback 分支
 
@@ -115,7 +116,7 @@ xcodebuild test -project Nook.xcodeproj -scheme Nook -configuration Debug \
   -only-testing:NookTests/PeekStatusResolverTests
 ```
 
-手动项按 spec §5（单 Agent 实时切换且 ≥10s 常驻、双 Agent 轮换 + 队尾关闭、live 期间切歌/完成不弹临时 peek、面板打开后不残留、无 Agent 时音乐进度条、完成 peek 会话标题 + 绿勾）。
+手动项按 spec §5（单 Agent 实时切换且 3s 自动收回、双 Agent 轮换 + 队尾关闭、live 期间切歌/完成不弹临时 peek、面板打开后不残留、无 Agent 时音乐进度条、完成 peek 会话标题 + 绿勾）。
 
 ## 2. 风险 / 边界
 

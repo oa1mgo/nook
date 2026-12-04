@@ -207,11 +207,21 @@ actor SessionStore {
         self.pendingChatItemClock = pendingChatItemClock
     }
 
+    /// Debug-log description that keeps ids but redacts conversation content.
+    /// opencode titles are user-visible session names and must not be written
+    /// to the debug file verbatim.
+    private static func logSafeDescription(_ event: SessionEvent) -> String {
+        if case .opencodeSessionTitle(let sessionId, let title) = event {
+            return "opencodeSessionTitle(sessionId: \(sessionId.prefix(12)), titleChars: \(title.count))"
+        }
+        return String(describing: event)
+    }
+
     // MARK: - Event Processing
 
     /// Process any session event - the ONLY way to mutate state
     func process(_ event: SessionEvent) async {
-        Self.logger.debug("Processing: \(String(describing: event), privacy: .public)")
+        Self.logger.debug("Processing: \(Self.logSafeDescription(event), privacy: .public)")
 
         switch event {
         case .hookReceived(let hookEvent):

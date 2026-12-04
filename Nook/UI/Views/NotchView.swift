@@ -1194,13 +1194,7 @@ struct NotchView: View {
             // milliseconds, so expanding on the raw event would flash the
             // notch for a request that is already gone. Schedule a short
             // grace period and re-validate against live session state.
-            let newPermissionSession = sessions
-                .filter { $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval }
-                .filter { newPendingIds.contains($0.stableId) }
-                .max(by: { $0.lastActivity < $1.lastActivity })
-            if let permissionSession = newPermissionSession {
-                schedulePermissionAutoExpand(for: permissionSession)
-            }
+            schedulePermissionAutoExpand()
         }
 
         previousPendingIds = currentIds
@@ -1209,15 +1203,18 @@ struct NotchView: View {
     /// Deferred permission auto-expand. Requests answered inside the grace
     /// period (automated permission runners reply in 3-5ms) never steal
     /// focus; requests still pending after it open the notch as before.
-    private func schedulePermissionAutoExpand(for session: SessionState) {
+    /// Live state is re-read when the timer fires, so a newer request
+    /// cancelling the timer cannot strand an earlier session that is still
+    /// waiting for approval.
+    private func schedulePermissionAutoExpand() {
         permissionAutoExpandTask?.cancel()
-        let sessionId = session.sessionId
         permissionAutoExpandTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, viewModel.status == .closed else { return }
-            guard let liveSession = sessionMonitor.instances.first(where: { $0.sessionId == sessionId }),
-                  liveSession.phase.isWaitingForApproval || liveSession.phase.isWaitingForTerminalApproval
-            else { return }
+            let pending = sessionMonitor.instances.filter {
+                $0.phase.isWaitingForApproval || $0.phase.isWaitingForTerminalApproval
+            }
+            guard let liveSession = pending.max(by: { $0.lastActivity < $1.lastActivity }) else { return }
 
             if !isCurrentlyViewingWaitingChat && !isAlreadyShowingPermissionChat(for: liveSession) {
                 viewModel.notchOpen(reason: .notification)

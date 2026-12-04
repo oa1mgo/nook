@@ -77,6 +77,9 @@ class NotchActivityCoordinator: ObservableObject {
     /// Peek notification shown at the bottom of the notch (e.g., agent completion, music peek)
     @Published var peekNotification: PeekNotification = .empty {
         didSet {
+            // In-place text refreshes must keep the original hide deadline:
+            // a live peek whose label changes should not restart its timer.
+            if suppressesPeekHideReschedule { return }
             if peekNotification.show {
                 schedulePeekHide()
             } else {
@@ -84,6 +87,9 @@ class NotchActivityCoordinator: ObservableObject {
             }
         }
     }
+
+    /// Set while `updateLiveAgentPeek` mutates the notification in place.
+    private var suppressesPeekHideReschedule = false
 
     /// Duration before auto-hiding the activity
     var activityDuration: TimeInterval = 0 // 0 = manual control (won't auto-hide)
@@ -170,12 +176,14 @@ class NotchActivityCoordinator: ObservableObject {
     }
 
     /// In-place refresh for the live agent peek: update the text and provider
-    /// without replaying the appearance animation. The assignment still runs
-    /// `didSet` → `schedulePeekHide()`, which restarts the 3s auto-hide timer.
+    /// without replaying the appearance animation. The auto-hide timer keeps
+    /// its original deadline instead of restarting on every refresh.
     func updateLiveAgentPeek(message: String, provider: SessionProvider?) {
         guard peekNotification.show, peekNotification.type == .agentStatus else { return }
+        suppressesPeekHideReschedule = true
         peekNotification.message = message
         peekNotification.provider = provider
+        suppressesPeekHideReschedule = false
     }
 
     /// Show music status peek notification
